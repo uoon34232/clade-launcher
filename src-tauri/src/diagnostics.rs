@@ -75,10 +75,13 @@ impl From<DiagError> for CodedError {
 // ----------------------------------------------------------------------------------- redaction
 
 /// Words whose value (after `=`, `:` or a space) is a secret.
-const SECRET_KEYS: [&str; 21] = [
+const SECRET_KEYS: [&str; 24] = [
     "access_token",
     "accesstoken",
     "refresh_token",
+    "device_code",
+    "user_code",
+    "otc",
     "id_token",
     "client_secret",
     "authorization",
@@ -701,11 +704,9 @@ fn profile_summary(root: &PortableRoot) -> String {
             SetupState::Ready { .. } => "ready".to_owned(),
         };
         out.push_str(&format!(
-            "- {} | Minecraft {} | {kind} | {state} | memory override: {} | extra JVM arguments: {}\n",
+            "- {} | Minecraft {} | {kind} | {state}\n",
             i.id.as_str(),
             i.minecraft.as_str(),
-            i.memory_mb.map_or("none".to_owned(), |m| format!("{m} MB")),
-            i.extra_jvm_args.len()
         ));
     }
     if !listing.problems.is_empty() {
@@ -843,7 +844,7 @@ fn prune(dir: &Path) {
         .collect();
     zips.sort();
     while zips.len() > KEEP {
-        let _ = fs::remove_file(zips.remove(0));
+        let _ = crate::portable::fsutil::remove_file_with_retry(&zips.remove(0));
     }
 }
 
@@ -866,6 +867,21 @@ mod redaction_regression_tests {
     use super::*;
     use crate::accounts::{AccountMeta, AccountStatus, AccountsFile};
     use crate::instances::InstanceId;
+
+    #[test]
+    fn device_user_code_and_otc_are_redacted() {
+        let root = Path::new("portable-root");
+        for (input, leak) in [
+            ("user_code=ABCD-EFGH status=pending", "ABCD-EFGH"),
+            (r#"{"user_code":"WXYZ-1234","interval":5}"#, "WXYZ-1234"),
+            ("otc=88442211&flow=device", "88442211"),
+            (r#"{"otc": "99117733"}"#, "99117733"),
+        ] {
+            let out = redact(root, input);
+            assert!(!out.contains(leak), "{leak} leaked in {out:?}");
+            assert!(out.contains("<redacted>"), "{out:?}");
+        }
+    }
 
     #[test]
     fn quoted_multi_word_secrets_redact_entire_quoted_span() {

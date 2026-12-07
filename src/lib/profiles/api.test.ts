@@ -15,6 +15,7 @@ import { BackendError } from "@/lib/ipc";
 import {
   parseCatalog,
   parseLoaderOptions,
+  parsePrepareStatus,
   parseProfiles,
   profilesApi,
   type NewProfileRequest,
@@ -73,9 +74,6 @@ describe("parsers validate backend data instead of trusting it", () => {
       playtimeSeconds: 0,
     });
     expect(s.profiles[2].loader).toBeNull();
-    expect(s.profiles[0].memoryMb).toBeNull();
-    expect(s.profiles[0].resolution).toBeNull();
-    expect(s.profiles[0].jvmArgs).toEqual([]);
     expect(s.selected).toBe("a");
     expect(s.totalPlaytimeSeconds).toBe(99720);
     expect(s.unreadable).toEqual([]);
@@ -89,87 +87,19 @@ describe("parsers validate backend data instead of trusting it", () => {
     });
   });
 
-  it("profiles: validates memoryMb overrides and unreadable instance folder names", () => {
-    const mk = (id: string, memoryMb: unknown) => ({
-      id,
-      name: id,
-      minecraft: "1.21.4",
-      kind: "vanilla",
-      memoryMb,
-    });
+  it("profiles: validates unreadable instance folder names and prepareStatus", () => {
     const s = parseProfiles({
-      profiles: [
-        mk("pos", 6144),
-        mk("nul", null),
-        mk("zero", 0),
-        mk("neg", -512),
-        mk("nan", Number.NaN),
-        mk("inf", Number.POSITIVE_INFINITY),
-        mk("str", "4096"),
-      ],
+      profiles: [],
       unreadable: ["corrupt-a", "", 42, null, "broken-b"],
     });
-    expect(s.profiles.map((p) => [p.id, p.memoryMb])).toEqual([
-      ["pos", 6144],
-      ["nul", null],
-      ["zero", null],
-      ["neg", null],
-      ["nan", null],
-      ["inf", null],
-      ["str", null],
-    ]);
     expect(s.unreadable).toEqual(["corrupt-a", "broken-b"]);
     expect(parseProfiles({ profiles: [], unreadable: "not-an-array" }).unreadable).toEqual([]);
-  });
-
-  it("profiles: validates resolution bounds and jvmArgs strings", () => {
-    const mk = (id: string, resolution: unknown, jvmArgs: unknown) => ({
-      id,
-      name: id,
-      minecraft: "1.21.4",
-      kind: "vanilla",
-      resolution,
-      jvmArgs,
+    expect(parsePrepareStatus(null)).toEqual({ state: "idle", error: null });
+    expect(parsePrepareStatus({ state: "preparing" })).toEqual({ state: "preparing", error: null });
+    expect(parsePrepareStatus({ state: "failed", error: { code: "offline" } })).toEqual({
+      state: "failed",
+      error: { code: "offline" },
     });
-    const seventyArgs = Array.from({ length: 70 }, (_, i) => `-Darg${i}`);
-    const maxLenArg = "a".repeat(512);
-    const overLenArg = "b".repeat(513);
-    const s = parseProfiles({
-      profiles: [
-        mk("ok", { width: 1280, height: 720 }, ["-XX:+UseStringDeduplication", "-ea"]),
-        mk("min-bound", { width: 320, height: 240 }, [maxLenArg, overLenArg]),
-        mk("max-bound", { width: 7680, height: 4320 }, seventyArgs),
-        mk("small", { width: 100, height: 720 }, [
-          "",
-          42,
-          "x".repeat(600),
-          "-Dfml.readTimeout=120",
-        ]),
-        mk("low-w", { width: 319, height: 240 }, null),
-        mk("low-h", { width: 1280, height: 239 }, null),
-        mk("high-h", { width: 1280, height: 4321 }, null),
-        mk("float", { width: 1280.5, height: 720 }, "not-an-array"),
-        mk("float-h", { width: 1280, height: 720.5 }, null),
-        mk("big", { width: 9999, height: 4320 }, null),
-      ],
-    });
-    expect(s.profiles[0].resolution).toEqual({ width: 1280, height: 720 });
-    expect(s.profiles[0].jvmArgs).toEqual(["-XX:+UseStringDeduplication", "-ea"]);
-    expect(s.profiles[1].resolution).toEqual({ width: 320, height: 240 });
-    expect(s.profiles[1].jvmArgs).toEqual([maxLenArg]);
-    expect(s.profiles[2].resolution).toEqual({ width: 7680, height: 4320 });
-    expect(s.profiles[2].jvmArgs).toHaveLength(64);
-    expect(s.profiles[2].jvmArgs?.[0]).toBe("-Darg0");
-    expect(s.profiles[2].jvmArgs?.[63]).toBe("-Darg63");
-    expect(s.profiles[3].resolution).toBeNull();
-    expect(s.profiles[3].jvmArgs).toEqual(["-Dfml.readTimeout=120"]);
-    expect(s.profiles[4].resolution).toBeNull();
-    expect(s.profiles[5].resolution).toBeNull();
-    expect(s.profiles[6].resolution).toBeNull();
-    expect(s.profiles[7].resolution).toBeNull();
-    expect(s.profiles[7].jvmArgs).toEqual([]);
-    expect(s.profiles[8].resolution).toBeNull();
-    expect(s.profiles[9].resolution).toBeNull();
   });
 
   it("profiles: validates removed entries, loader fallback, playtime clamping, and removedAt", () => {
@@ -354,15 +284,10 @@ describe("calls", () => {
       profilesApi.create({ name: "N", minecraft: "1.21.4", profile: { type: "vanilla" } }),
     ).rejects.toThrow(/not available/);
     await expect(profilesApi.rename("survival", "Hardcore")).rejects.toThrow(/not available/);
-    await expect(profilesApi.setMemory("survival", 6144)).rejects.toThrow(/not available/);
-    await expect(
-      profilesApi.setResolution("survival", { width: 1280, height: 720 }),
-    ).rejects.toThrow(/not available/);
-    await expect(profilesApi.setJvmArgs("survival", ["-ea"])).rejects.toThrow(/not available/);
     await expect(profilesApi.setVersion("survival", "1.21.4")).rejects.toThrow(/not available/);
-    await expect(profilesApi.duplicate("survival")).rejects.toThrow(/not available/);
     await expect(profilesApi.openFolder("survival")).rejects.toThrow(/not available/);
     await expect(profilesApi.openInstancesFolder()).rejects.toThrow(/not available/);
+    await expect(profilesApi.prepareStatus("survival")).rejects.toThrow(/not available/);
     await expect(profilesApi.cancelPrepare()).rejects.toThrow(/not available/);
     await expect(profilesApi.remove("survival")).rejects.toThrow(/not available/);
     await expect(profilesApi.restore("survival-100-abcd1234")).rejects.toThrow(/not available/);
@@ -388,16 +313,11 @@ describe("calls", () => {
     };
     await profilesApi.create(req);
     await profilesApi.rename("survival", "Hardcore");
-    await profilesApi.setMemory("survival", 6144);
-    await profilesApi.setMemory("survival", null);
-    await profilesApi.setResolution("survival", { width: 1280, height: 720 });
-    await profilesApi.setResolution("survival", null);
-    await profilesApi.setJvmArgs("survival", ["-XX:+UseStringDeduplication"]);
     await profilesApi.setVersion("survival", "1.21.4");
     await profilesApi.setVersion("survival", "1.21.4", { mode: "pinned", version: "0.19.5" });
-    await profilesApi.duplicate("survival");
     await profilesApi.openFolder("survival");
     await profilesApi.openInstancesFolder();
+    await profilesApi.prepareStatus("survival");
     await profilesApi.cancelPrepare();
     await profilesApi.remove("survival");
     await profilesApi.restore("survival-100-abcd1234");
@@ -410,11 +330,6 @@ describe("calls", () => {
       ["get_loader_options", { minecraft: "1.21.4" }],
       ["create_profile", { request: req }],
       ["rename_profile", { id: "survival", name: "Hardcore" }],
-      ["set_profile_memory", { id: "survival", mb: 6144 }],
-      ["set_profile_memory", { id: "survival", mb: null }],
-      ["set_profile_resolution", { id: "survival", resolution: { width: 1280, height: 720 } }],
-      ["set_profile_resolution", { id: "survival", resolution: null }],
-      ["set_profile_jvm_args", { id: "survival", args: ["-XX:+UseStringDeduplication"] }],
       ["set_profile_version", { id: "survival", minecraft: "1.21.4", loaderVersion: null }],
       [
         "set_profile_version",
@@ -424,9 +339,9 @@ describe("calls", () => {
           loaderVersion: { mode: "pinned", version: "0.19.5" },
         },
       ],
-      ["duplicate_profile", { id: "survival" }],
       ["open_profile_folder", { id: "survival" }],
       ["open_instances_folder", undefined],
+      ["prepare_status", { id: "survival" }],
       ["cancel_prepare", undefined],
       ["remove_profile", { id: "survival" }],
       ["restore_profile", { folder: "survival-100-abcd1234" }],

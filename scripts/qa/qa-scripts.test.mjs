@@ -395,7 +395,7 @@ describe("the runbook", () => {
   it("records that Smart App Control blocks an unsigned Clade.exe and must not be bypassed", () => {
     expect(doc).toMatch(/Smart App Control blocks an unsigned `Clade\.exe`/);
     expect(doc).toMatch(/Do not disable Smart App Control/);
-    expect(doc).toMatch(/code-signed \(not implemented yet\)/);
+    expect(doc).toMatch(/not code-signed/);
   });
   it("keeps the display, GPU and window-geometry safety rules and the one-Sandbox rule", () => {
     expect(doc).toMatch(/Never change the host's display, GPU, resolution, DPI or driver/);

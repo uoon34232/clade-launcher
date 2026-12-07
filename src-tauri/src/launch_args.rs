@@ -41,7 +41,7 @@ use crate::runtimes::ManagedJava;
 pub const LAUNCHER_NAME: &str = "Clade";
 /// Above this UTF-16 length, `-cp` entries under the Clade folder are rewritten relative to `cwd`.
 const COMPACT_CP_CHARS: usize = 20_000;
-/// Above this UTF-16 length on Java 9+, `-cp` spills to `instances/<id>/.clade-jvm.args`.
+/// Above this UTF-16 length on Java 9+, `-cp` and `-p`/`--module-path` spill to `instances/<id>/.clade-jvm.args`.
 const MAX_COMMAND_CHARS: usize = 28_000;
 /// Windows refuses a `CreateProcessW` command line longer than 32,767 `WCHAR`s; keep safety margin.
 const HARD_MAX_COMMAND_CHARS: usize = 30_000;
@@ -266,6 +266,11 @@ impl GameCommand {
     /// shown as `<clade>` so the log does not depend on where the folder lives.
     pub fn redacted(&self, root: &PortableRoot) -> String {
         let rootp = root.path().to_string_lossy().into_owned();
+        let compat_rootp = crate::portable::fsutil::child_compatible_path(root.path())
+            .to_string_lossy()
+            .into_owned();
+        let short_rootp = crate::portable::fsutil::short_path_if_available(root.path())
+            .map(|p| p.to_string_lossy().into_owned());
         let prog = self.program.to_string_lossy().into_owned();
         let mut parts = Vec::with_capacity(self.args.len() + 1);
         let mut hide_next = false;
@@ -282,8 +287,16 @@ impl GameCommand {
                     text = text.replace(s.as_str(), "<redacted>");
                 }
             }
+            text = text.replace(&rootp, "<clade>");
+            if !compat_rootp.is_empty() && compat_rootp != rootp {
+                text = text.replace(&compat_rootp, "<clade>");
+            }
+            if let Some(short) = &short_rootp {
+                if !short.is_empty() && short != &rootp && short != &compat_rootp {
+                    text = text.replace(short, "<clade>");
+                }
+            }
             text = text
-                .replace(&rootp, "<clade>")
                 .replace(r"..\..\..", "<clade>")
                 .replace("../../..", "<clade>");
             parts.push(if text.contains(' ') || text.is_empty() {
@@ -298,12 +311,14 @@ impl GameCommand {
     /// Builds the process: environment cleared first, then only our explicit variables, and no
     /// console window. The game is started directly, never through a shell.
     pub fn to_process(&self) -> std::process::Command {
+        let program = crate::portable::fsutil::child_compatible_path(&self.program);
+        let cwd = crate::portable::fsutil::child_compatible_path(&self.cwd);
         // portability-allow: the single place the game process is created; env is scrubbed below
-        let mut c = std::process::Command::new(&self.program);
+        let mut c = std::process::Command::new(&program);
         c.env_clear()
             .envs(&self.env)
             .args(&self.args)
-            .current_dir(&self.cwd);
+            .current_dir(&cwd);
         {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -362,6 +377,10 @@ fn utf8(p: &Path) -> Result<String, LaunchError> {
     p.to_str().map(str::to_owned).ok_or(LaunchError::NotUtf8)
 }
 
+fn child_utf8(p: &Path) -> Result<String, LaunchError> {
+    utf8(&crate::portable::fsutil::child_compatible_path(p))
+}
+
 /// What a version's assets look like on disk (older versions read plain, named files).
 enum AssetLayout {
     Hashed,
@@ -405,7 +424,7 @@ pub struct BuildInput<'a> {
     pub identity: &'a Identity,
     pub memory_mb: u32,
     pub resolution: Option<Resolution>,
-    /// The profile's own JVM arguments (validated when the profile was saved).
+    /// Extra JVM arguments, if any.
     pub extra_jvm_args: &'a [String],
     pub sys: &'a SystemEnv,
     /// Where the game's temporary files go (inside the Clade folder).
@@ -460,7 +479,18 @@ fn compact_classpath_relative(
     else {
         return Ok(());
     };
-    let Some(rel_game) = crate::portable::fsutil::strip_prefix_portable(game_dir, root) else {
+    let child_root = crate::portable::fsutil::child_compatible_path(root);
+    let short_root = crate::portable::fsutil::short_path_if_available(root);
+    let strip_root = |p: &Path| {
+        crate::portable::fsutil::strip_prefix_portable(p, root)
+            .or_else(|| crate::portable::fsutil::strip_prefix_portable(p, &child_root))
+            .or_else(|| {
+                short_root
+                    .as_deref()
+                    .and_then(|sr| crate::portable::fsutil::strip_prefix_portable(p, sr))
+            })
+    };
+    let Some(rel_game) = strip_root(game_dir) else {
         return Ok(());
     };
     let depth = rel_game
@@ -476,7 +506,7 @@ fn compact_classpath_relative(
     }
     let mut rewritten = Vec::new();
     for entry in jvm_args[cp_idx + 1].split(';') {
-        if let Some(rel) = crate::portable::fsutil::strip_prefix_portable(Path::new(entry), root) {
+        if let Some(rel) = strip_root(Path::new(entry)) {
             rewritten.push(utf8(&up.join(rel))?);
         } else {
             rewritten.push(entry.to_owned());
@@ -486,37 +516,71 @@ fn compact_classpath_relative(
     Ok(())
 }
 
-fn maybe_spill_classpath_argfile(
-    args: &mut Vec<String>,
-    main_idx: usize,
-    root: &Path,
-    instance_root: &Path,
-    token: &str,
-) -> Result<(), LaunchError> {
-    let Some(cp_idx) = (0..main_idx.saturating_sub(1))
-        .find(|&idx| args[idx] == "-cp" || args[idx] == "-classpath")
-    else {
-        return Ok(());
-    };
-    let cp_val = &args[cp_idx + 1];
-    // Java argfiles are read in the OS ANSI codepage, never UTF-8, and must never hold credentials.
-    if !cp_val.is_ascii() || (!token.is_empty() && cp_val.contains(token)) {
-        return Ok(());
-    }
-    let mut escaped = String::with_capacity(cp_val.len() + 64);
-    for ch in cp_val.chars() {
+fn escape_argfile_value(val: &str) -> String {
+    let mut escaped = String::with_capacity(val.len() + 64);
+    for ch in val.chars() {
         match ch {
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             c => escaped.push(c),
         }
     }
-    let content = format!("-cp\n\"{escaped}\"\n");
+    escaped
+}
+
+fn maybe_spill_jvm_argfile(
+    args: &mut Vec<String>,
+    main_idx: usize,
+    root: &Path,
+    instance_root: &Path,
+    token: &str,
+) -> Result<(), LaunchError> {
+    // Java argfiles are read in the OS ANSI codepage, never UTF-8, and must never hold credentials.
+    let eligible = |v: &str| v.is_ascii() && (token.is_empty() || !v.contains(token));
+    let mut spans: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+    let mut content = String::new();
+    let mut idx = 0;
+    while idx < main_idx {
+        let cur = args[idx].as_str();
+        if matches!(cur, "-cp" | "-classpath" | "-p" | "--module-path") {
+            if idx + 1 < main_idx {
+                let val = &args[idx + 1];
+                if eligible(val) {
+                    let flag = if cur == "-classpath" { "-cp" } else { cur };
+                    content.push_str(flag);
+                    content.push('\n');
+                    content.push('"');
+                    content.push_str(&escape_argfile_value(val));
+                    content.push_str("\"\n");
+                    spans.push(idx..=idx + 1);
+                }
+                idx += 2;
+                continue;
+            }
+        } else if let Some(val) = cur.strip_prefix("--module-path=") {
+            if eligible(val) {
+                content.push_str("--module-path=\"");
+                content.push_str(&escape_argfile_value(val));
+                content.push_str("\"\n");
+                spans.push(idx..=idx);
+            }
+        }
+        idx += 1;
+    }
+    if spans.is_empty() {
+        return Ok(());
+    }
     let argfile = instance_root.join(".clade-jvm.args");
     crate::portable::fsutil::reject_links_between(root, &argfile)
         .map_err(|e| LaunchError::BadVersion(e.to_string()))?;
     if crate::portable::fsutil::atomic_write(&argfile, content.as_bytes()).is_ok() {
-        args.splice(cp_idx..=cp_idx + 1, ["@../.clade-jvm.args".to_owned()]);
+        for (i, span) in spans.iter().enumerate().rev() {
+            if i == 0 {
+                args.splice(span.clone(), ["@../.clade-jvm.args".to_owned()]);
+            } else {
+                args.drain(span.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -547,6 +611,9 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
     if utf8(i.root.path())?.contains(';')
         || utf8(i.dirs.root())?.contains(';')
         || utf8(i.temp_dir)?.contains(';')
+        || child_utf8(i.root.path())?.contains(';')
+        || child_utf8(i.dirs.root())?.contains(';')
+        || child_utf8(i.temp_dir)?.contains(';')
     {
         return Err(LaunchError::UnsupportedFolderPath);
     }
@@ -566,7 +633,7 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
         if !p.is_file() {
             missing.push(lib.name.clone());
         }
-        cp.push(utf8(&p)?);
+        cp.push(child_utf8(&p)?);
     }
     let client_jar = i
         .root
@@ -577,7 +644,7 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
     if !client_jar.is_file() {
         missing.push(format!("Minecraft {}", r.base_id));
     }
-    cp.push(utf8(&client_jar)?);
+    cp.push(child_utf8(&client_jar)?);
     if let Some(first) = missing.first() {
         return Err(LaunchError::MissingFile(if missing.len() == 1 {
             first.clone()
@@ -605,17 +672,19 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
 
     // Perform all fallible path conversions and template validation before exposing credentials.
     let home = i.dirs.home_dir();
-    let game_dir_utf8 = utf8(&game_dir)?;
-    let assets_root_utf8 = utf8(&assets_root)?;
-    let game_assets_utf8 = utf8(&game_assets)?;
-    let natives_dir_utf8 = utf8(&i.dirs.natives_dir())?;
-    let libdir_utf8 = utf8(&libdir)?;
-    let temp_dir_utf8 = utf8(i.temp_dir)?;
-    let home_utf8 = utf8(&home)?;
-    let log_path_utf8 = log_path.as_deref().map(utf8).transpose()?;
+    let program_compat = crate::portable::fsutil::child_compatible_path(&i.java.exe);
+    let cwd_compat = crate::portable::fsutil::child_compatible_path(&game_dir);
+    let game_dir_utf8 = child_utf8(&game_dir)?;
+    let assets_root_utf8 = child_utf8(&assets_root)?;
+    let game_assets_utf8 = child_utf8(&game_assets)?;
+    let natives_dir_utf8 = child_utf8(&i.dirs.natives_dir())?;
+    let libdir_utf8 = child_utf8(&libdir)?;
+    let temp_dir_utf8 = child_utf8(i.temp_dir)?;
+    let home_utf8 = child_utf8(&home)?;
+    let log_path_utf8 = log_path.as_deref().map(child_utf8).transpose()?;
     let sys_root = utf8(&i.sys.system_root)?;
-    let appdata_utf8 = utf8(&home.join("AppData").join("Roaming"))?;
-    let localappdata_utf8 = utf8(&home.join("AppData").join("Local"))?;
+    let appdata_utf8 = child_utf8(&home.join("AppData").join("Roaming"))?;
+    let localappdata_utf8 = child_utf8(&home.join("AppData").join("Local"))?;
 
     let features = LaunchFeatures {
         has_custom_resolution: i.resolution.is_some(),
@@ -767,13 +836,15 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
     );
     drop(vars);
 
-    if utf16_command_line_len(&i.java.exe, &args.0) > COMPACT_CP_CHARS {
+    if utf16_command_line_len(&program_compat, &args.0) > COMPACT_CP_CHARS {
         compact_classpath_relative(&mut args.0[..main_idx], i.root.path(), &game_dir)?;
     }
-    if utf16_command_line_len(&i.java.exe, &args.0) > MAX_COMMAND_CHARS && i.java.java_major >= 9 {
-        maybe_spill_classpath_argfile(&mut args.0, main_idx, i.root.path(), i.dirs.root(), &token)?;
+    if utf16_command_line_len(&program_compat, &args.0) > MAX_COMMAND_CHARS
+        && i.java.java_major >= 9
+    {
+        maybe_spill_jvm_argfile(&mut args.0, main_idx, i.root.path(), i.dirs.root(), &token)?;
     }
-    if utf16_command_line_len(&i.java.exe, &args.0) > HARD_MAX_COMMAND_CHARS {
+    if utf16_command_line_len(&program_compat, &args.0) > HARD_MAX_COMMAND_CHARS {
         return Err(LaunchError::TooLong);
     }
 
@@ -812,9 +883,9 @@ pub fn build(i: &BuildInput<'_>) -> Result<GameCommand, LaunchError> {
     }
 
     Ok(GameCommand {
-        program: i.java.exe.clone(),
+        program: program_compat,
         args: std::mem::take(&mut args.0),
-        cwd: game_dir,
+        cwd: cwd_compat,
         env,
         secrets: vec![std::mem::take(&mut *token)],
     })

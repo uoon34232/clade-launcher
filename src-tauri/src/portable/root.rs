@@ -59,8 +59,10 @@ pub fn normalize_verbatim_path(p: PathBuf) -> PathBuf {
     let Some(s) = p.to_str() else {
         return p;
     };
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
+    if s.get(..8)
+        .is_some_and(|pre| pre.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &s[8..]));
     }
     if let Some(drive) = s.strip_prefix(r"\\?\") {
         let b = drive.as_bytes();
@@ -311,6 +313,10 @@ mod tests {
     fn verbatim_prefixes_are_normalized() {
         let p = normalize_verbatim_path(PathBuf::from(r"\\?\UNC\srv\share\Clade"));
         assert_eq!(p, PathBuf::from(r"\\srv\share\Clade"));
+        assert_eq!(
+            normalize_verbatim_path(PathBuf::from(r"\\?\unc\srv\share\Clade")),
+            PathBuf::from(r"\\srv\share\Clade")
+        );
         assert_eq!(
             normalize_verbatim_path(PathBuf::from(r"\\?\C:\Clade")),
             PathBuf::from(r"C:\Clade")

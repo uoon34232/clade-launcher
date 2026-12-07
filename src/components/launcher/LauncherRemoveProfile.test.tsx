@@ -140,10 +140,7 @@ interface SetupOptions {
 /** A backend double matching Rust's `remove_profile` and `restore_profile` semantics. */
 function makeProfilesApi(initial: ProfilesSnapshot, opts: SetupOptions = {}) {
   let current = initial;
-  const removedExtras = new Map<
-    string,
-    Pick<ProfileSummary, "ready" | "memoryMb" | "resolution" | "jvmArgs">
-  >();
+  const removedExtras = new Map<string, Pick<ProfileSummary, "ready">>();
   return {
     list: vi.fn<ProfilesApi["list"]>(() => Promise.resolve(current)),
     select: vi.fn<ProfilesApi["select"]>((id) => {
@@ -156,24 +153,15 @@ function makeProfilesApi(initial: ProfilesSnapshot, opts: SetupOptions = {}) {
     loaderOptions: vi.fn<ProfilesApi["loaderOptions"]>(() => Promise.resolve([])),
     create: vi.fn<ProfilesApi["create"]>(() => Promise.reject(new Error("no"))),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
     openInstancesFolder: vi.fn<ProfilesApi["openInstancesFolder"]>(() => Promise.resolve()),
     prepare: vi.fn<ProfilesApi["prepare"]>(() => new Promise<ProfilesSnapshot>(() => undefined)),
+    prepareStatus: vi.fn<NonNullable<ProfilesApi["prepareStatus"]>>(() =>
+      Promise.resolve({ state: "idle", error: null }),
+    ),
     cancelPrepare: vi.fn<ProfilesApi["cancelPrepare"]>(() => Promise.resolve()),
     remove: vi.fn<ProfilesApi["remove"]>((id) => {
       if (opts.failWith) return Promise.reject(opts.failWith);
@@ -196,9 +184,6 @@ function makeProfilesApi(initial: ProfilesSnapshot, opts: SetupOptions = {}) {
       }
       removedExtras.set(folder, {
         ready: gone.ready,
-        memoryMb: gone.memoryMb,
-        resolution: gone.resolution,
-        jvmArgs: gone.jvmArgs,
       });
       const removed = [
         {
@@ -301,6 +286,21 @@ const openMenu = async (name: RegExp = /Profile: /) => {
   return screen.findByRole("menu");
 };
 
+const openRemoveFromDialog = async (
+  profileName: string,
+  triggerName: RegExp = /^(Profile:|Профиль:)/,
+) => {
+  await openMenu(triggerName);
+  fireEvent.click(
+    screen.getByRole("menuitem", {
+      name: new RegExp(`^(Manage ${profileName}|Настроить: ${profileName})$`),
+    }),
+  );
+  const profileDialog = await screen.findByRole("dialog");
+  fireEvent.click(within(profileDialog).getByRole("button", { name: /^(Remove|Убрать)$/ }));
+  return screen.findByRole("dialog", { name: /Clade\?$/ });
+};
+
 beforeEach(() => {
   setLocale("en");
   globalThis.ResizeObserver ??= class {
@@ -325,30 +325,20 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("Remove from Clade", () => {
-  it("is a pinned, separated action of the profile menu; profile rows carry no buttons of their own", async () => {
+  it("keeps the dock profile menu clean with per-row Manage icons and + Create profile", async () => {
     setup(snap("a", profile("a", "Alpha"), profile("b", "Beta")));
     const menu = await openMenu();
     const items = within(menu)
       .getAllByRole("menuitem")
-      .map((i) => i.textContent);
-    expect(items).toEqual([
-      "+ Create profile",
-      "Profile settings…",
-      "Open profile folder",
-      "Verify files",
-      "Remove from Clade…",
-    ]);
-    // two separators: the list | the normal actions | the removal
-    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
-    expect(within(menu).queryAllByRole("button")).toHaveLength(0); // no per-row trash buttons
+      .map((i) => i.getAttribute("aria-label") ?? i.textContent);
+    expect(items).toEqual(["Manage Alpha", "Manage Beta", "+ Create profile"]);
+    expect(within(menu).getAllByRole("separator")).toHaveLength(1);
     expect(within(menu).getAllByRole("menuitemradio")).toHaveLength(2);
   });
 
   it("asks first, names the profile, and says nothing is deleted; Cancel changes nothing", async () => {
     const { api } = setup(snap("a", profile("a", "Alpha"), profile("b", "Beta")));
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openRemoveFromDialog("Alpha");
     expect(dialog.textContent).toContain("Remove “Alpha” from Clade?");
     expect(dialog.textContent).toContain(
       "The profile will disappear from Clade, but its worlds, mods, settings, screenshots and other files will be kept inside the Clade folder. Nothing will be permanently deleted.",
@@ -364,9 +354,8 @@ describe("Remove from Clade", () => {
     const { api } = setup(
       snap("b", profile("a", "Alpha"), profile("b", "Beta"), profile("c", "Gamma")),
     );
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    expect((await screen.findByRole("dialog")).textContent).toContain("“Beta”");
+    const dialog = await openRemoveFromDialog("Beta");
+    expect(dialog.textContent).toContain("“Beta”");
     fireEvent.click(screen.getByRole("button", { name: "Remove from Clade" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(api.remove).toHaveBeenCalledTimes(1);
@@ -383,9 +372,7 @@ describe("Remove from Clade", () => {
 
   it("removing the last profile returns to the empty-profile state", async () => {
     setup(snap("a", profile("a", "Only")));
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    await screen.findByRole("dialog");
+    await openRemoveFromDialog("Only");
     fireEvent.click(screen.getByRole("button", { name: "Remove from Clade" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByRole("button", { name: /Create a profile/ })).toBeTruthy();
@@ -396,9 +383,7 @@ describe("Remove from Clade", () => {
     setup(snap("a", profile("a", "Alpha")), {
       failWith: new BackendError("busy", "already_running"),
     });
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    await screen.findByRole("dialog");
+    await openRemoveFromDialog("Alpha");
     fireEvent.click(screen.getByRole("button", { name: "Remove from Clade" }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("This profile is starting or running. Close the game first.");
@@ -414,9 +399,7 @@ describe("Remove from Clade", () => {
     const pending = deferred<ProfilesSnapshot>();
     api.remove.mockImplementationOnce(() => pending.promise);
 
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openRemoveFromDialog("Alpha");
 
     const confirmBtn = within(dialog).getByRole("button", { name: "Remove from Clade" });
     fireEvent.click(confirmBtn);
@@ -461,19 +444,24 @@ describe("Remove from Clade", () => {
     setup(snap("a", profile("a", "Alpha")), { signedIn: false });
     await screen.findByRole("button", { name: "Sign in to continue" });
     await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Manage Alpha" }));
+    const signedOutDialog = await screen.findByRole("dialog");
     expect(
-      screen.getByRole("menuitem", { name: "Remove from Clade…" }).hasAttribute("data-disabled"),
+      within(signedOutDialog).getByRole<HTMLButtonElement>("button", { name: "Remove" }).disabled,
     ).toBe(false);
     expect(
-      screen.getByRole("menuitem", { name: "Verify files" }).hasAttribute("data-disabled"),
+      within(signedOutDialog).getByRole<HTMLButtonElement>("button", { name: "Verify files" })
+        .disabled,
     ).toBe(true);
     cleanup();
 
     setup(snap("a", profile("a", "Alpha")), { running: "a" });
     await screen.findByRole("button", { name: "Playing" });
     await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Manage Alpha" }));
+    const runningDialog = await screen.findByRole("dialog");
     expect(
-      screen.getByRole("menuitem", { name: "Remove from Clade…" }).hasAttribute("data-disabled"),
+      within(runningDialog).getByRole<HTMLButtonElement>("button", { name: "Remove" }).disabled,
     ).toBe(true);
   });
 
@@ -498,9 +486,7 @@ describe("Remove from Clade", () => {
   it("is worded in Russian", async () => {
     setLocale("ru");
     const { api } = setup(snap("a", profile("a", "Альфа"), profile("b", "Бета")));
-    await openMenu(/Профиль: /);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Убрать из Clade…" }));
-    const dialog = await screen.findByRole("dialog");
+    const dialog = await openRemoveFromDialog("Альфа", /Профиль: /);
     expect(dialog.textContent).toContain("Убрать «Альфа» из Clade?");
     expect(dialog.textContent).toContain(
       "Профиль исчезнет из Clade, но его миры, моды, настройки, скриншоты и другие файлы останутся сохранены в папке Clade. Ничего не будет удалено безвозвратно.",
@@ -525,9 +511,7 @@ describe("Remove from Clade", () => {
 
   it("restores a removed profile from the menu and from the empty-profile banner, and opens the retained folder", async () => {
     const { api } = setup(snap("a", profile("a", "Alpha"), profile("b", "Beta")));
-    await openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-    await screen.findByRole("dialog");
+    await openRemoveFromDialog("Alpha");
     fireEvent.click(screen.getByRole("button", { name: "Remove from Clade" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
@@ -545,10 +529,11 @@ describe("Remove from Clade", () => {
     expect(screen.getByRole("button", { name: "Profile: Alpha. Change profile" })).toBeTruthy();
 
     // Remove both profiles: the empty-state notice leads into the restore dialog too.
-    for (const label of [/Profile: Alpha/, /Profile: Beta/]) {
-      await openMenu(label);
-      fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Clade…" }));
-      await screen.findByRole("dialog");
+    for (const [name, label] of [
+      ["Alpha", /Profile: Alpha/],
+      ["Beta", /Profile: Beta/],
+    ] as const) {
+      await openRemoveFromDialog(name, label);
       fireEvent.click(screen.getByRole("button", { name: "Remove from Clade" }));
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     }
@@ -785,13 +770,12 @@ describe("Remove from Clade", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Restore…" }));
     const dialog = await screen.findByRole("dialog", { name: "Removed profiles" });
     expect(within(dialog).getByText("Fabric Pack")).toBeTruthy();
-    expect(within(dialog).getByText("Fabric 1.20.1 · 0.16.9 · 1h 1m")).toBeTruthy();
+    expect(within(dialog).getByText("Fabric 1.20.1 · 0.16.9")).toBeTruthy();
     expect(within(dialog).getByText("Forge Draft")).toBeTruthy();
     expect(within(dialog).getByText("Forge 1.21.1")).toBeTruthy();
     expect(within(dialog).getByText("Long Vanilla")).toBeTruthy();
-    expect(within(dialog).getByText("Vanilla 1.21.4 · 1m")).toBeTruthy();
+    expect(within(dialog).getAllByText("Vanilla 1.21.4")).toHaveLength(2);
     expect(within(dialog).getByText("Quick Vanilla")).toBeTruthy();
-    expect(within(dialog).getByText("Vanilla 1.21.4")).toBeTruthy();
 
     const items = within(dialog).getAllByRole("listitem");
     expect(items).toHaveLength(4);
@@ -837,11 +821,8 @@ describe("Remove from Clade", () => {
     fireEvent.click(within(status).getByRole("button", { name: "Восстановить…" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Убранные профили" });
-    expect(dialog.textContent).toContain(
-      "Миры, моды и настройки нетронутыми хранятся в папке Clade. Восстановление вернёт профиль в список; открой папку, если хочешь удалить файлы вручную.",
-    );
     expect(within(dialog).getByText("Альфа")).toBeTruthy();
-    expect(within(dialog).getByText("Ванильный 1.21.4 · 2 ч 5 мин")).toBeTruthy();
+    expect(within(dialog).getByText("Ванильный 1.21.4")).toBeTruthy();
     expect(within(dialog).getByRole("button", { name: "Открыть папку" })).toBeTruthy();
     expect(within(dialog).getByRole("button", { name: "Готово" })).toBeTruthy();
 

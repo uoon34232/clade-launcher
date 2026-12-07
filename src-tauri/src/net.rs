@@ -17,7 +17,7 @@ use std::time::Duration;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::download_policy::{DownloadPolicy, PolicyError, DEFAULT_ALLOWED_HOSTS};
+use crate::download_policy::{DownloadPolicy, PolicyError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -207,6 +207,8 @@ fn get_or_build_client(
 enum RedirectReject {
     #[error("too many redirects")]
     TooManyRedirects,
+    #[error("redirect policy unavailable")]
+    MissingPolicy,
     #[error("{0}")]
     Blocked(#[from] PolicyError),
 }
@@ -217,7 +219,7 @@ fn check_redirect_hop(previous_count: usize, url: &Url) -> Result<(), RedirectRe
     }
     let policy = ACTIVE_POLICY
         .try_with(|p| *p)
-        .unwrap_or_else(|_| DownloadPolicy::new(DEFAULT_ALLOWED_HOSTS));
+        .map_err(|_| RedirectReject::MissingPolicy)?;
     policy.check(url).map_err(RedirectReject::Blocked)
 }
 
@@ -420,13 +422,14 @@ impl Transport for HttpFetcher {
             let mut response = builder.send().await.map_err(map_reqwest_err)?;
             policy.check(response.url())?;
             let status = response.status().as_u16();
-            if response
-                .content_length()
-                .is_some_and(|n| n > max_response_bytes as u64)
-            {
+            let content_len = response.content_length();
+            if content_len.is_some_and(|n| n > max_response_bytes as u64) {
                 return Err(FetchError::TooLarge(max_response_bytes));
             }
-            let mut body = Zeroizing::new(Vec::new());
+            let initial_cap = content_len
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(0, |n| n.min(max_response_bytes).min(256 * 1024));
+            let mut body = Zeroizing::new(Vec::with_capacity(initial_cap));
             while let Some(chunk) = response
                 .chunk()
                 .await
@@ -474,13 +477,14 @@ impl Fetcher for HttpFetcher {
                 if !response.status().is_success() {
                     return Err(FetchError::Status(response.status().as_u16()));
                 }
-                if response
-                    .content_length()
-                    .is_some_and(|n| n > max_bytes as u64)
-                {
+                let content_len = response.content_length();
+                if content_len.is_some_and(|n| n > max_bytes as u64) {
                     return Err(FetchError::TooLarge(max_bytes));
                 }
-                let mut body = Vec::new();
+                let initial_cap = content_len
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map_or(0, |n| n.min(max_bytes).min(256 * 1024));
+                let mut body = Vec::with_capacity(initial_cap);
                 loop {
                     let next = if mode == Mode::Documents {
                         tokio::time::timeout(DOCUMENT_READ_TIMEOUT, response.chunk())
@@ -875,9 +879,15 @@ mod tests {
         let fabric = Url::parse("https://maven.fabricmc.net/net/fabricmc/x.jar").unwrap();
         let evil = Url::parse("https://example.org/x").unwrap();
 
-        // Fallback outside task-local scope uses DEFAULT_ALLOWED_HOSTS.
-        assert!(check_redirect_hop(0, &mojang).is_ok());
-        assert!(check_redirect_hop(0, &evil).is_err());
+        // Outside task-local scope, redirect hops fail closed rather than falling back to globals.
+        assert_eq!(
+            check_redirect_hop(0, &mojang),
+            Err(RedirectReject::MissingPolicy)
+        );
+        assert_eq!(
+            check_redirect_hop(0, &evil),
+            Err(RedirectReject::MissingPolicy)
+        );
         assert_eq!(
             check_redirect_hop(MAX_REDIRECTS, &mojang),
             Err(RedirectReject::TooManyRedirects)

@@ -39,9 +39,6 @@ pub const MOTION_MODES: [&str; 3] = ["system", "on", "off"];
 /// How the window material (the translucent "glass" treatment) is chosen: follow the Windows
 /// "Transparency effects" preference, always try it, or never use it.
 pub const TRANSPARENCY_MODES: [&str; 3] = ["system", "on", "off"];
-/// Whether the launcher shows only essential everyday controls (`simple`) or full power-user
-/// options (`advanced`).
-pub const UI_MODES: [&str; 2] = ["simple", "advanced"];
 /// What Clade does with its window when Minecraft starts.
 pub const ON_LAUNCH_MODES: [&str; 3] = ["embed", "keep_open", "hide"];
 /// What Clade does with its window when Minecraft closes.
@@ -58,8 +55,6 @@ pub struct UiPrefs {
     /// The language the person chose (`en` or `ru`). `None` means "never chosen": the UI then
     /// follows the Windows language, and an explicit choice is never overridden afterwards.
     pub language: Option<String>,
-    /// `simple` (minimal everyday controls) or `advanced` (full controls).
-    pub ui_mode: String,
     /// `system` (follow Windows), `light` or `dark`.
     pub theme: String,
     /// `system` (follow Windows), `on` or `off`.
@@ -77,7 +72,6 @@ impl Default for UiPrefs {
             sound: SoundPrefs::default(),
             last_phrase: None,
             language: None,
-            ui_mode: "simple".to_owned(),
             theme: "system".to_owned(),
             reduced_motion: "system".to_owned(),
             transparency: "system".to_owned(),
@@ -86,7 +80,7 @@ impl Default for UiPrefs {
     }
 }
 
-/// Game defaults that apply to every profile (a profile's own memory setting still wins).
+/// Game defaults that apply to every profile.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MinecraftPrefs {
@@ -186,9 +180,6 @@ impl UiPrefs {
             .is_some_and(|l| !is_supported_language(l))
         {
             self.language = None;
-        }
-        if !UI_MODES.contains(&self.ui_mode.as_str()) {
-            self.ui_mode = Self::default().ui_mode;
         }
         if !THEME_MODES.contains(&self.theme.as_str()) {
             self.theme = Self::default().theme;
@@ -366,7 +357,6 @@ impl LauncherSettings {
                     &mut bad,
                 ),
                 language: leaf(&ui, "language", "ui.language", d.ui.language, &mut bad),
-                ui_mode: leaf(&ui, "ui_mode", "ui.ui_mode", d.ui.ui_mode, &mut bad),
                 theme: leaf(&ui, "theme", "ui.theme", d.ui.theme, &mut bad),
                 reduced_motion: leaf(
                     &ui,
@@ -506,15 +496,6 @@ impl LauncherSettings {
             return false;
         }
         self.ui.language = Some(code.to_owned());
-        true
-    }
-
-    /// Records the interface complexity mode (`simple` or `advanced`).
-    pub fn set_ui_mode(&mut self, mode: &str) -> bool {
-        if !UI_MODES.contains(&mode) {
-            return false;
-        }
-        self.ui.ui_mode = mode.to_owned();
         true
     }
 
@@ -1353,20 +1334,18 @@ mod tests {
     }
 
     #[test]
-    fn ui_mode_defaults_to_simple_switches_to_advanced_and_sanitizes_unknown_values() {
-        let mut s = LauncherSettings::default();
-        assert_eq!(s.ui.ui_mode, "simple");
-        assert!(s.set_ui_mode("advanced"));
-        assert_eq!(s.ui.ui_mode, "advanced");
-        assert!(!s.set_ui_mode("expert"));
-        assert_eq!(s.ui.ui_mode, "advanced");
-        assert!(s.reset_user_prefs());
-        assert_eq!(s.ui.ui_mode, "simple");
-
+    fn legacy_settings_with_ui_mode_still_load_cleanly() {
         let mut doc = full_valid();
-        doc["ui"]["ui_mode"] = serde_json::json!("turbo");
-        let (_d, salvaged) = load_json(&doc);
-        assert_eq!(salvaged.ui.ui_mode, "simple");
+        doc["ui"]["ui_mode"] = serde_json::json!("advanced");
+        let (_d, loaded) = load_json(&doc);
+        assert_eq!(loaded.ui.language.as_deref(), Some("ru"));
+        assert_eq!(loaded.ui.theme, "dark");
+
+        // Even when another broken field triggers salvage(), a legacy ui_mode field is ignored cleanly.
+        doc["ui"]["theme"] = serde_json::json!(42);
+        doc["ui"]["ui_mode"] = serde_json::json!(123);
+        let (_d2, salvaged) = load_json(&doc);
+        assert_eq!(salvaged.ui.theme, "system");
         assert_eq!(salvaged.ui.language.as_deref(), Some("ru"));
     }
 

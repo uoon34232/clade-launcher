@@ -14,6 +14,7 @@ interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   size?: keyof typeof WIDTH;
+  className?: string;
   /** Element to focus on open; the first focusable element otherwise. */
   initialFocus?: RefObject<HTMLElement | null>;
   /** While true Escape and the backdrop do nothing (a save is running, or a destructive confirmation is showing). */
@@ -34,6 +35,7 @@ export function Modal({
   open,
   onOpenChange,
   size = "md",
+  className,
   initialFocus,
   locked = false,
   closeOnBackdrop = true,
@@ -54,12 +56,12 @@ export function Modal({
       }}
     >
       <DialogContent
-        showCloseButton={false}
         initialFocus={initialFocus}
         className={cn(
-          "glass-modal text-graphite data-open:slide-in-from-bottom-2 data-closed:slide-out-to-bottom-2 max-h-[calc(100vh-2rem)] max-w-[calc(100%-2rem)] grid-cols-1 gap-0 overflow-x-hidden overflow-y-auto rounded-[1.75rem] duration-200",
+          "glass-modal text-graphite data-open:slide-in-from-bottom-2 data-closed:slide-out-to-bottom-2 max-h-[calc(100vh-2rem)] max-w-[calc(100%-2rem)] grid-cols-1 gap-0 overflow-x-hidden overflow-y-auto rounded-[1.75rem] transition-[background-color,box-shadow] duration-200",
           size === "xl" ? "px-6 py-5" : "p-7",
           WIDTH[size],
+          className,
         )}
       >
         {children}
@@ -68,9 +70,17 @@ export function Modal({
   );
 }
 
-export function ModalHeader({ title, description }: { title: string; description?: string }) {
+export function ModalHeader({
+  title,
+  description,
+  className,
+}: {
+  title: string;
+  description?: string;
+  className?: string;
+}) {
   return (
-    <div className="mb-5 min-w-0">
+    <div className={cn("mb-5 min-w-0", className)}>
       <DialogTitle
         className="font-serif text-[1.75rem] leading-tight font-normal tracking-[-0.02em] break-words"
         style={{ fontVariationSettings: '"opsz" 72, "SOFT" 60' }}
@@ -91,32 +101,5 @@ export function ModalFooter({ children }: { children: ReactNode }) {
     <div className="mt-1 flex flex-wrap items-center justify-end gap-3 gap-y-2 pt-1">
       {children}
     </div>
-  );
-}
-
-/** A titled group inside a modal body. Sentence-case label, no boxes. `compact` tightens the spacing. */
-export function ModalSection({
-  title,
-  compact = false,
-  className,
-  children,
-}: {
-  title: string;
-  compact?: boolean;
-  /** Local spacing tweaks only (for example a tighter gap where a screen must fit the smallest window). */
-  className?: string;
-  children: ReactNode;
-}) {
-  return (
-    <section
-      className={cn(
-        "border-graphite/10 flex flex-col border-t first:border-t-0 first:pt-0",
-        compact ? "gap-2.5 py-2.5" : "gap-3 py-5",
-        className,
-      )}
-    >
-      <h3 className="text-ink-muted text-[0.8125rem] font-medium">{title}</h3>
-      {children}
-    </section>
   );
 }

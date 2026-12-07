@@ -1201,12 +1201,15 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
         29
     );
 
-    // 1) Compaction tier (> 20,000 UTF-16 chars, <= 28,000 after relativizing):
+    // 1) Compaction tier (> 20,000 UTF-16 chars, <= 28,000 after relativizing), crossing the
+    //    >= 248-char `GetShortPathNameW` boundary for individual `.jar` paths while `root` itself
+    //    remains < 248 chars:
     let dir = tempfile::tempdir().unwrap();
     let deep = dir
         .path()
         .join("a_very_deeply_nested_portable_usb_folder_structure_segment_one")
         .join("a_very_deeply_nested_portable_usb_folder_structure_segment_two")
+        .join("extra_usb_segment_twenty")
         .join("Clade Folder");
     let root = PortableRoot::at(deep);
     root.ensure_layout().unwrap();
@@ -1214,7 +1217,7 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
 
     let mut lib_vals = Vec::new();
     let mut lib_paths_owned = Vec::new();
-    for idx in 0..115 {
+    for idx in 0..160 {
         let rel = format!("org/example/modlib{idx:03}/1.0.{idx}/modlib{idx:03}-1.0.{idx}.jar");
         lib_vals.push(lib(&format!("org.example:modlib{idx:03}:1.0.{idx}"), &rel));
         lib_paths_owned.push(rel);
@@ -1236,10 +1239,20 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
             .iter()
             .all(|p| p.starts_with(r"..\..\..\") || p.starts_with("../../../")),
         "entries under root compacted relative to instances/<id>/game: {:?}",
-        &cp_entries[..3]
+        cp_entries
+            .iter()
+            .filter(|p| !p.starts_with(r"..\..\..\") && !p.starts_with("../../../"))
+            .take(3)
+            .collect::<Vec<_>>()
     );
     let shown = compacted.redacted(&e_deep.root);
     assert!(!shown.contains(TOKEN) && shown.contains("<clade>"));
+    if let Some(short_root) = crate::portable::fsutil::short_path_if_available(e_deep.root.path()) {
+        assert!(
+            !shown.contains(&*short_root.to_string_lossy()),
+            "redacted command must not leak 8.3 short root path: {shown}"
+        );
+    }
 
     // 2) Argfile tier (> 28,000 UTF-16 chars even after relative compaction):
     let e_huge = env();
@@ -1444,6 +1457,123 @@ fn argfile_spill_refuses_non_ascii_tokens_and_links_and_enforces_hard_limit_on_j
             }),
             Err(LaunchError::BadVersion(_))
         ));
+    }
+}
+
+#[test]
+fn argfile_spill_includes_module_path_flags_and_strips_verbatim_prefixes_for_child_jvm() {
+    let e = env();
+    with_vanilla(&e);
+
+    let mut module_entries = Vec::new();
+    for idx in 0..220 {
+        module_entries.push(format!(
+            "${{library_directory}}/cpw/mods/mod_component_{idx:03}/2.0.{idx}/mod_component_{idx:03}-2.0.{idx}.jar"
+        ));
+    }
+    let huge_module_path = module_entries.join("${classpath_separator}");
+    let neo_huge = json!({
+        "id": "neoforge-huge",
+        "inheritsFrom": "1.21.4",
+        "type": "release",
+        "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+        "arguments": {
+            "jvm": [
+                "-p",
+                huge_module_path,
+                "--module-path",
+                huge_module_path,
+                "--module-path=${library_directory}/cpw/mods/extra/1.0/extra-1.0.jar",
+                "--add-modules",
+                "ALL-MODULE-PATH"
+            ],
+            "game": ["--launchTarget", "neoforgeclient"]
+        },
+        "libraries": [
+            lib("cpw.mods:bootstraplauncher:2.0.2", "cpw/mods/bootstraplauncher/2.0.2/bootstraplauncher-2.0.2.jar")
+        ]
+    });
+    install(
+        &e.root,
+        "neoforge-huge",
+        &neo_huge,
+        &["cpw/mods/bootstraplauncher/2.0.2/bootstraplauncher-2.0.2.jar"],
+        None,
+    );
+
+    let spilled = build_for(&e, "neoforge-huge", 21, 4096, &[]).unwrap();
+    assert!(spilled.args.iter().any(|a| a == "@../.clade-jvm.args"));
+    assert!(
+        !spilled.args.iter().any(|a| {
+            a == "-cp"
+                || a == "-classpath"
+                || a == "-p"
+                || a == "--module-path"
+                || a.starts_with("--module-path=")
+        }),
+        "classpath and module-path flags must all spill into .clade-jvm.args: {:?}",
+        spilled.args
+    );
+    assert!(utf16_command_line_len(&spilled.program, &spilled.args) < 5_000);
+
+    let inst_id = &InstanceStore::new(&e.root).list().unwrap().instances[0].id;
+    let argfile = InstanceStore::new(&e.root)
+        .dirs(inst_id)
+        .root()
+        .join(".clade-jvm.args");
+    let content = fs::read_to_string(&argfile).unwrap();
+    assert!(content.is_ascii());
+    assert!(content.contains("-p\n\""));
+    assert!(content.contains("--module-path\n\""));
+    assert!(content.contains("--module-path=\""));
+    assert!(content.contains("-cp\n\""));
+    assert!(content.contains("mod_component_000"));
+    assert!(content.contains("extra-1.0.jar"));
+    assert!(!content.contains(TOKEN));
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let deep_dir = tempfile::tempdir().unwrap();
+        let mut long_path = deep_dir.path().to_path_buf();
+        while long_path.as_os_str().encode_wide().count() < 252 {
+            long_path.push("portable_segment_for_verbatim_test");
+        }
+        fs::create_dir_all(&long_path).unwrap();
+        let verbatim_root = PortableRoot::at(long_path.canonicalize().unwrap());
+        assert!(verbatim_root.path().to_string_lossy().starts_with(r"\\?\"));
+        verbatim_root.ensure_layout().unwrap();
+        let long_env = Env {
+            _dir: deep_dir,
+            root: verbatim_root.clone(),
+        };
+        with_vanilla(&long_env);
+        let long_inst = InstanceStore::new(&verbatim_root)
+            .create(NewInstance::vanilla("LongRoot", "1.21.4").unwrap(), 1)
+            .unwrap();
+        let java21 = java_for(&verbatim_root, 21);
+        let resolved = resolve(&verbatim_root, "1.21.4").unwrap();
+        let dirs = InstanceStore::new(&verbatim_root).dirs(&long_inst.id);
+        let temp = verbatim_root.game_tmp_dir().join(long_inst.id.as_str());
+        let sys = SystemEnv::from_process();
+        let cmd = build(&BuildInput {
+            root: &verbatim_root,
+            dirs: &dirs,
+            resolved: &resolved,
+            java: &java21,
+            identity: &identity(),
+            memory_mb: 2048,
+            resolution: None,
+            extra_jvm_args: &[],
+            sys: &sys,
+            temp_dir: &temp,
+        })
+        .unwrap();
+        assert!(!cmd.program.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!cmd.cwd.to_string_lossy().starts_with(r"\\?\"));
+        assert!(cmd.args.iter().all(|a| !a.contains(r"\\?\")));
+        assert!(cmd.env.values().all(|v| !v.contains(r"\\?\")));
     }
 }
 

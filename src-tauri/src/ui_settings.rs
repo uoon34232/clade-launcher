@@ -57,8 +57,6 @@ pub struct UiSettingsDto {
     pub language: Option<String>,
     /// The Windows display language (a locale name such as `ru-RU`), for the first-run default.
     pub system_locale: Option<String>,
-    /// `simple` or `advanced`.
-    pub ui_mode: String,
     /// `system`, `light` or `dark`.
     pub theme: String,
     /// `system`, `on` or `off`.
@@ -99,7 +97,6 @@ impl UiSettingsDto {
             last_phrase: s.ui.last_phrase.clone(),
             language: s.ui.language.clone(),
             system_locale: crate::system::system_locale(),
-            ui_mode: s.ui.ui_mode.clone(),
             theme: s.ui.theme.clone(),
             reduced_motion: s.ui.reduced_motion.clone(),
             transparency: s.ui.transparency.clone(),
@@ -320,22 +317,6 @@ fn unsupported() -> CodedError {
 }
 
 #[tauri::command]
-pub async fn set_ui_mode(
-    app: AppHandle,
-    state: State<'_, SettingsState>,
-    mode: String,
-) -> Result<(), CodedError> {
-    if !crate::settings::UI_MODES.contains(&mode.as_str()) {
-        return Err(unsupported());
-    }
-    apply_blocking(&app, &state, false, move |s| {
-        let before = s.ui.ui_mode.clone();
-        s.set_ui_mode(&mode) && s.ui.ui_mode != before
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn set_theme(
     app: AppHandle,
     state: State<'_, SettingsState>,
@@ -488,7 +469,6 @@ mod tests {
                 last_phrase: None,
                 language: None,
                 system_locale: dto.system_locale.clone(),
-                ui_mode: "simple".into(),
                 theme: "system".into(),
                 reduced_motion: "system".into(),
                 transparency: "system".into(),
@@ -598,7 +578,6 @@ mod tests {
             last_phrase: Some("welcome-back".into()),
             language: Some("ru".into()),
             system_locale: Some("ru-RU".into()),
-            ui_mode: "advanced".into(),
             theme: "dark".into(),
             reduced_motion: "on".into(),
             transparency: "off".into(),
@@ -615,7 +594,7 @@ mod tests {
             version: "0.1.0".into(),
         })
         .unwrap();
-        assert_eq!(json["uiMode"], "advanced");
+        assert!(json.get("uiMode").is_none());
         assert_eq!(json["theme"], "dark");
         assert_eq!(json["reducedMotion"], "on");
         assert_eq!(json["transparency"], "off");

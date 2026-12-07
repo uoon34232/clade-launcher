@@ -4,6 +4,7 @@ import { expect, test } from "./support/test";
 import {
   accountTrigger,
   headline,
+  openSettings,
   playButton,
   profileTrigger,
   settingsButton,
@@ -71,7 +72,7 @@ async function expectFocusRingCleared(locator: Locator): Promise<void> {
 }
 
 test.describe("modal basics", () => {
-  test("Settings (Simple): focus moves in, wraps forwards and backwards, toggles switch, and returns on close", async ({
+  test("Settings: focus moves in, wraps forwards and backwards across all controls, toggles sound switch, and returns on close", async ({
     page,
     backend,
     openApp,
@@ -84,33 +85,37 @@ test.describe("modal basics", () => {
     const dialog = page.getByRole("dialog", { name: text("settings.title") });
     await expect(dialog).toBeVisible();
 
-    const simpleRadio = dialog
-      .getByRole("radiogroup", { name: text("settings.mode") })
-      .getByRole("radio", { name: text("settings.mode.simple") });
     const englishRadio = dialog
       .getByRole("radiogroup", { name: text("settings.language") })
       .getByRole("radio", { name: "English" });
-    const themeSystemRadio = dialog
+    const themeAutoRadio = dialog
       .getByRole("radiogroup", { name: text("settings.theme") })
-      .getByRole("radio", { name: text("settings.theme.system") });
-    const soundSwitch = dialog.getByRole("switch", { name: text("settings.sound") });
-    const volumeSlider = dialog.getByRole("slider", { name: text("settings.volume") });
+      .getByRole("radio", { name: text("settings.theme.auto") });
+    const soundSwitch = dialog.getByRole("switch", { name: text("settings.soundShort") });
+    const memorySlider = dialog.getByRole("slider", { name: text("settings.memory.slider") });
+    const autoMemoryBtn = dialog.getByRole("button", { name: text("settings.memory.autoShort") });
+    const gameWindowEmbedRadio = dialog
+      .getByRole("radiogroup", { name: text("settings.gameWindow") })
+      .getByRole("radio", { name: text("settings.gameWindow.embed") });
     const openFolderBtn = dialog.getByRole("button", { name: text("settings.openFolder") });
-    const resetBtn = dialog.getByRole("button", { name: text("settings.reset") });
+    const checkUpdatesBtn = dialog.getByRole("button", {
+      name: text("settings.updateWithVersion", { version: "0.1.0" }),
+    });
+    const moreActionsBtn = dialog.getByRole("button", { name: text("settings.moreActions") });
     const catBtn = dialog.getByRole("button", { name: text("settings.cat") });
-    const checkUpdatesBtn = dialog.getByRole("button", { name: text("settings.checkUpdates") });
     const doneBtn = dialog.getByRole("button", { name: text("common.done") });
 
     await expectTabOrder(page, [
-      simpleRadio,
       englishRadio,
-      themeSystemRadio,
+      themeAutoRadio,
       soundSwitch,
-      volumeSlider,
+      memorySlider,
+      autoMemoryBtn,
+      gameWindowEmbedRadio,
       openFolderBtn,
-      resetBtn,
-      catBtn,
       checkUpdatesBtn,
+      moreActionsBtn,
+      catBtn,
       doneBtn,
     ]);
 
@@ -119,12 +124,10 @@ test.describe("modal basics", () => {
     await expect(soundSwitch).toBeChecked();
     await page.keyboard.press("Space");
     await expect(soundSwitch).not.toBeChecked();
-    await expect(volumeSlider).toBeDisabled();
     await expect.poll(async () => (await backend.state()).ui.soundEnabled).toBe(false);
 
     await page.keyboard.press("Enter");
     await expect(soundSwitch).toBeChecked();
-    await expect(volumeSlider).toBeEnabled();
     await expect.poll(async () => (await backend.state()).ui.soundEnabled).toBe(true);
 
     await page.keyboard.press("Escape");
@@ -132,83 +135,7 @@ test.describe("modal basics", () => {
     await expect(trigger).toBeFocused();
   });
 
-  test("Settings (Advanced) traps focus across all sections and locks Escape during Reset confirmation", async ({
-    page,
-    openApp,
-  }) => {
-    await openApp();
-    const trigger = settingsButton(page);
-    await trigger.focus();
-    await page.keyboard.press("Enter");
-
-    const dialog = page.getByRole("dialog", { name: text("settings.title") });
-    const modeGroup = dialog.getByRole("radiogroup", { name: text("settings.mode") });
-    const simpleRadio = modeGroup.getByRole("radio", { name: text("settings.mode.simple") });
-    const advancedRadio = modeGroup.getByRole("radio", { name: text("settings.mode.advanced") });
-    await expect(simpleRadio).toBeFocused();
-    await page.keyboard.press("ArrowRight");
-    await expect(advancedRadio).toBeChecked();
-    await expect(advancedRadio).toBeFocused();
-
-    await expectTabOrder(page, [
-      advancedRadio,
-      dialog
-        .getByRole("radiogroup", { name: text("settings.language") })
-        .getByRole("radio", { name: "English" }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.theme") })
-        .getByRole("radio", { name: text("settings.theme.system") }),
-      dialog.getByRole("switch", { name: text("settings.sound") }),
-      dialog.getByRole("slider", { name: text("settings.volume") }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.motion") })
-        .getByRole("radio", { name: text("settings.motion.system") }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.transparency") })
-        .getByRole("radio", { name: text("settings.transparency.system") }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.memory") })
-        .getByRole("radio", { name: text("settings.memory.auto") }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.onLaunch") })
-        .getByRole("radio", { name: text("settings.onLaunch.embed") }),
-      dialog
-        .getByRole("radiogroup", { name: text("settings.onExit") })
-        .getByRole("radio", { name: text("settings.onExit.show") }),
-      dialog.getByRole("button", { name: text("settings.openFolder") }),
-      dialog.getByRole("button", { name: text("common.openLogs") }),
-      dialog.getByRole("button", { name: text("settings.exportDiagnostics") }),
-      dialog.getByRole("button", { name: text("settings.reset") }),
-      dialog.getByRole("button", { name: text("settings.cat") }),
-      dialog.getByRole("button", { name: text("settings.checkUpdates") }),
-      dialog.getByRole("button", { name: text("common.done") }),
-    ]);
-
-    const resetBtn = dialog.getByRole("button", { name: text("settings.reset") });
-    await resetBtn.focus();
-    await page.keyboard.press("Enter");
-
-    const keepBtn = dialog.getByRole("button", { name: text("settings.resetKeep") });
-    const confirmResetBtn = dialog.getByRole("button", { name: text("settings.resetDo") });
-    const catBtn = dialog.getByRole("button", { name: text("settings.cat") });
-    await expect(keepBtn).toBeFocused();
-
-    // Locked during confirmation: Escape must not dismiss the dialog.
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeVisible();
-    await expect(keepBtn).toBeVisible();
-
-    await expectTabOrder(page, [keepBtn, confirmResetBtn, catBtn]);
-
-    await page.keyboard.press("Enter");
-    await expect(resetBtn).toBeFocused();
-
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(trigger).toBeFocused();
-  });
-
-  test("Create profile focuses Name, skips inert modded controls when Vanilla, visits them when Modded, and restores focus to trigger", async ({
+  test("Create profile focuses Name, traverses the unified loader bar, and restores focus to trigger", async ({
     page,
     openApp,
   }) => {
@@ -220,35 +147,44 @@ test.describe("modal basics", () => {
     const nameInput = dialog.getByLabel(text("create.name"));
     await expect(nameInput).toBeFocused();
 
-    const versionCombo = dialog.getByRole("combobox", { name: text("create.mcVersion") });
+    const snapshotsBtn = dialog.getByRole("button", { name: text("create.showSnapshots") });
+    const versionCombo = dialog.getByRole("combobox", { name: text("create.versionShort") });
     await expect(versionCombo).toBeVisible();
     await nameInput.fill("Alder");
     await nameInput.focus();
 
-    const typeGroup = dialog.getByRole("radiogroup", { name: text("create.typeLabel") });
-    const vanillaRadio = typeGroup.getByRole("radio", { name: text("profile.vanilla") });
-    const moddedRadio = typeGroup.getByRole("radio", { name: text("profile.modded") });
+    const loaderGroup = dialog.getByRole("radiogroup", { name: text("create.loaderLabel") });
+    const vanillaRadio = loaderGroup.getByRole("radio", { name: text("create.vanillaShort") });
+    const fabricRadio = loaderGroup.getByRole("radio", { name: "Fabric" });
     const cancelBtn = dialog.getByRole("button", { name: text("common.cancel") });
-    const submitBtn = dialog.getByRole("button", { name: text("create.submit") });
+    const submitBtn = dialog.getByRole("button", { name: text("create.submitShort") });
 
-    // Vanilla selected: collapsed modded loader section is `inert` and skipped on Tab / Shift+Tab.
-    await expectTabOrder(page, [nameInput, versionCombo, vanillaRadio, cancelBtn, submitBtn]);
+    await expectTabOrder(page, [
+      nameInput,
+      snapshotsBtn,
+      versionCombo,
+      vanillaRadio,
+      cancelBtn,
+      submitBtn,
+    ]);
 
-    // Modded selected: loader radiogroup becomes reachable between type and footer buttons.
     await vanillaRadio.focus();
     await page.keyboard.press("ArrowRight");
-    await expect(moddedRadio).toBeChecked();
-    const fabricRadio = dialog
-      .getByRole("radiogroup", { name: text("create.loaderLabel") })
-      .getByRole("radio", { name: "Fabric" });
-    await expect(fabricRadio).toBeEnabled();
+    await expect(fabricRadio).toBeChecked();
+    await expect(submitBtn).toBeEnabled();
+
+    const loaderVersionCombo = dialog.getByRole("combobox", {
+      name: text("create.loaderVersion"),
+    });
+    await expect(loaderVersionCombo).toBeVisible();
 
     await nameInput.focus();
     await expectTabOrder(page, [
       nameInput,
+      snapshotsBtn,
       versionCombo,
-      moddedRadio,
       fabricRadio,
+      loaderVersionCombo,
       cancelBtn,
       submitBtn,
     ]);
@@ -283,7 +219,6 @@ test.describe("keyboard operation", () => {
       await expect(control).toBeFocused();
     }
 
-    // Navigate back to PlayButton via Shift+Tab (no manual .focus()).
     await page.keyboard.press("Shift+Tab");
     await expect(playButton(page)).toBeFocused();
 
@@ -298,7 +233,6 @@ test.describe("keyboard operation", () => {
     await expect(playButton(page)).toHaveAttribute("aria-busy", "false");
     await expect(playButton(page)).toBeEnabled();
 
-    // Reach PlayButton via Shift+Tab from Settings again and activate with Space.
     await settingsButton(page).focus();
     await page.keyboard.press("Shift+Tab");
     await expect(playButton(page)).toBeFocused();
@@ -355,27 +289,9 @@ test.describe("keyboard operation", () => {
     await page.getByRole("menuitem", { name: text("profile.create") }).click();
     const dialog = page.getByRole("dialog", { name: text("create.title") });
 
-    const typeGroup = dialog.getByRole("radiogroup", { name: text("create.typeLabel") });
-    const vanilla = typeGroup.getByRole("radio", { name: text("profile.vanilla") });
-    const modded = typeGroup.getByRole("radio", { name: text("profile.modded") });
-
-    await expect(vanilla).toHaveAttribute("tabindex", "0");
-    await expect(modded).toHaveAttribute("tabindex", "-1");
-    await vanilla.focus();
-    await page.keyboard.press("ArrowRight");
-    await expect(modded).toBeChecked();
-    await expect(modded).toBeFocused();
-    await expect(modded).toHaveAttribute("tabindex", "0");
-    await expect(vanilla).toHaveAttribute("tabindex", "-1");
-
-    await page.keyboard.press("ArrowLeft");
-    await expect(vanilla).toBeChecked();
-    await expect(vanilla).toBeFocused();
-    await expect(vanilla).toHaveAttribute("tabindex", "0");
-    await expect(modded).toHaveAttribute("tabindex", "-1");
-
     // Operate the Minecraft version Select combobox solely via keyboard to pick 1.20.1.
-    const versionCombo = dialog.getByRole("combobox", { name: text("create.mcVersion") });
+    const versionCombo = dialog.getByRole("combobox", { name: text("create.versionShort") });
+    await expect(versionCombo).toBeVisible();
     await versionCombo.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("listbox")).toBeVisible();
@@ -393,25 +309,28 @@ test.describe("keyboard operation", () => {
     await expect(versionCombo).toContainText("1.20.1");
     await expect(versionCombo).toBeFocused();
 
-    // Switch to Modded so the 4-loader Segmented group (with disabled NeoForge on 1.20.1) is active.
-    await vanilla.focus();
-    await page.keyboard.press("ArrowRight");
-
+    // Unified 5-option Segmented bar (Vanilla | Fabric | Forge | NeoForge [disabled on 1.20.1] | Quilt).
     const loaderGroup = dialog.getByRole("radiogroup", { name: text("create.loaderLabel") });
+    const vanilla = loaderGroup.getByRole("radio", {
+      name: text("create.vanillaShort"),
+      exact: true,
+    });
     const fabric = loaderGroup.getByRole("radio", { name: "Fabric", exact: true });
     const forge = loaderGroup.getByRole("radio", { name: "Forge", exact: true });
     const neoforge = loaderGroup.getByRole("radio", { name: "NeoForge", exact: true });
     const quilt = loaderGroup.getByRole("radio", { name: "Quilt", exact: true });
 
-    await expect(fabric).toBeEnabled();
-    await expect(neoforge).toBeDisabled();
-    await expect(fabric).toBeChecked();
-    await expect(fabric).toHaveAttribute("tabindex", "0");
-    await expect(forge).toHaveAttribute("tabindex", "-1");
-    await expect(neoforge).toHaveAttribute("tabindex", "-1");
-    await expect(quilt).toHaveAttribute("tabindex", "-1");
+    await expect(vanilla).toHaveAttribute("tabindex", "0");
+    await expect(fabric).toHaveAttribute("tabindex", "-1");
 
-    await fabric.focus();
+    await vanilla.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(fabric).toBeChecked();
+    await expect(fabric).toBeFocused();
+    await expect(fabric).toHaveAttribute("tabindex", "0");
+    await expect(vanilla).toHaveAttribute("tabindex", "-1");
+    await expect(neoforge).toBeDisabled();
+
     await page.keyboard.press("ArrowRight");
     await expect(forge).toBeChecked();
     await expect(forge).toBeFocused();
@@ -423,12 +342,12 @@ test.describe("keyboard operation", () => {
     await expect(quilt).toBeChecked();
     await expect(quilt).toBeFocused();
 
-    // ArrowRight wraps forward from Quilt to Fabric.
+    // ArrowRight wraps forward from Quilt to Vanilla.
     await page.keyboard.press("ArrowRight");
-    await expect(fabric).toBeChecked();
-    await expect(fabric).toBeFocused();
+    await expect(vanilla).toBeChecked();
+    await expect(vanilla).toBeFocused();
 
-    // ArrowUp wraps backward from Fabric to Quilt.
+    // ArrowUp wraps backward from Vanilla to Quilt.
     await page.keyboard.press("ArrowUp");
     await expect(quilt).toBeChecked();
     await expect(quilt).toBeFocused();
@@ -444,8 +363,8 @@ test.describe("keyboard operation", () => {
     await expect(quilt).toBeFocused();
 
     await page.keyboard.press("Home");
-    await expect(fabric).toBeChecked();
-    await expect(fabric).toBeFocused();
+    await expect(vanilla).toBeChecked();
+    await expect(vanilla).toBeFocused();
   });
 
   test("the account menu navigates its grid items, switches accounts, and opens Manage from the keyboard", async ({
@@ -522,19 +441,18 @@ test.describe("remaining modal keyboard flows", () => {
 
     const classicRadio = dialog
       .getByRole("radiogroup", { name: text("accountModal.skinModel") })
-      .getByRole("radio", { name: text("accountModal.skinClassic") });
-    const choosePngBtn = dialog.getByRole("button", { name: text("accountModal.choosePng") });
-    const restoreBtn = dialog.getByRole("button", { name: text("accountModal.restoreDefault") });
+      .getByRole("radio", { name: text("accountModal.skinClassicShort") });
+    const uploadSkinBtn = dialog.getByRole("button", { name: text("accountModal.uploadSkin") });
     const removeTrigger = dialog.getByRole("button", {
-      name: text("accountModal.signOutRemove"),
+      name: text("accountModal.signOutShort"),
     });
     const doneBtn = dialog.getByRole("button", { name: text("common.done") });
 
-    await expectTabOrder(page, [classicRadio, choosePngBtn, restoreBtn, removeTrigger, doneBtn], 4);
+    await expectTabOrder(page, [classicRadio, uploadSkinBtn, removeTrigger, doneBtn], 3);
 
     await removeTrigger.focus();
     await page.keyboard.press("Enter");
-    const keepBtn = dialog.getByRole("button", { name: text("accountModal.keep") });
+    const keepBtn = dialog.getByRole("button", { name: text("accountModal.keepShort") });
     const confirmRemoveBtn = dialog.getByRole("button", { name: text("accountModal.remove") });
     await expect(keepBtn).toBeFocused();
 
@@ -550,41 +468,38 @@ test.describe("remaining modal keyboard flows", () => {
     await expect(accountTrigger(page)).toBeFocused();
   });
 
-  test("ProfileDialog traps focus, restores focus from VersionEditor Cancel, and returns to trigger", async ({
+  test("ProfileDialog traps focus in clean and dirty states and returns focus to trigger", async ({
     page,
     openApp,
   }) => {
     await openApp();
     await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.settings") }).click();
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: "Survival" }) })
+      .click();
 
-    const dialog = page.getByRole("dialog", { name: "Survival" });
+    const dialog = page.getByRole("dialog", { name: text("profileModal.details") });
     await expect(dialog).toBeVisible();
 
     const nameInput = dialog.getByLabel(text("create.name"));
-    const changeVersionBtn = dialog.getByRole("button", {
-      name: text("profileModal.changeVersion"),
-    });
-    const openFolderBtn = dialog.getByRole("button", { name: text("profile.openFolder") });
+    const snapshotsBtn = dialog.getByRole("button", { name: text("create.showSnapshots") });
+    const versionCombo = dialog.getByRole("combobox", { name: text("profileModal.version") });
+    const openFolderBtn = dialog.getByRole("button", { name: text("profileModal.openFolder") });
     const verifyBtn = dialog.getByRole("button", { name: text("profile.verify") });
-    const removeBtn = dialog.getByRole("button", { name: text("profile.remove") });
-    const duplicateBtn = dialog.getByRole("button", { name: text("profileModal.duplicate") });
+    const removeBtn = dialog.getByRole("button", { name: text("profileModal.removeShort") });
     const doneBtn = dialog.getByRole("button", { name: text("common.done") });
 
+    await expect(versionCombo).toBeVisible();
     await expectTabOrder(page, [
       nameInput,
-      changeVersionBtn,
+      snapshotsBtn,
+      versionCombo,
       openFolderBtn,
       verifyBtn,
       removeBtn,
-      duplicateBtn,
       doneBtn,
     ]);
 
-    await changeVersionBtn.focus();
-    await page.keyboard.press("Enter");
-    const versionCombo = dialog.getByRole("combobox");
-    await expect(versionCombo).toBeVisible();
     await versionCombo.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("listbox")).toBeVisible();
@@ -593,8 +508,22 @@ test.describe("remaining modal keyboard flows", () => {
     await page.keyboard.press("Enter");
     await expect(versionCombo).toContainText("1.21.1");
 
-    await dialog.getByRole("button", { name: text("common.cancel") }).click();
-    await expect(changeVersionBtn).toBeFocused();
+    const cancelBtn = dialog.getByRole("button", { name: text("common.cancel") });
+    const saveBtn = dialog.getByRole("button", { name: text("profileModal.save") });
+    await expectTabOrder(
+      page,
+      [
+        nameInput,
+        snapshotsBtn,
+        versionCombo,
+        openFolderBtn,
+        verifyBtn,
+        removeBtn,
+        cancelBtn,
+        saveBtn,
+      ],
+      2,
+    );
 
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -607,7 +536,11 @@ test.describe("remaining modal keyboard flows", () => {
   }) => {
     await openApp();
     await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: "Survival" }) })
+      .click();
+    const profileDialog = page.getByRole("dialog", { name: text("profileModal.details") });
+    await profileDialog.getByRole("button", { name: text("profileModal.removeShort") }).click();
 
     const dialog = page.getByRole("dialog", {
       name: text("removeProfile.title", { profile: "Survival" }),
@@ -814,7 +747,7 @@ test.describe("SignInDialog locked recovery flow", () => {
     const dialog = page.getByRole("dialog", { name: text("signin.unlockTitle") });
     await expect(dialog).toBeVisible();
     const passInput = dialog.getByLabel(text("common.passphrase"));
-    const forgotLink = dialog.getByRole("button", { name: text("recovery.link") });
+    const forgotLink = unlockLink(dialog);
     const cancelBtn = dialog.getByRole("button", { name: text("common.cancel") });
     await expectTabOrder(page, [passInput, forgotLink, cancelBtn]);
 
@@ -838,6 +771,10 @@ test.describe("SignInDialog locked recovery flow", () => {
   });
 });
 
+function unlockLink(dialog: Locator): Locator {
+  return dialog.getByRole("button", { name: text("recovery.link") });
+}
+
 test.describe("visual accessibility and reduced-motion regressions", () => {
   test.describe("reduced motion keeps the Settings gear stationary", () => {
     test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, reducedMotion: "on" } } });
@@ -859,7 +796,7 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
   test.describe("dark theme contrast, SelectTrigger surface, and native range track", () => {
     test.use({
       backendConfig: {
-        ui: { ...DEFAULT_CONFIG.ui, theme: "dark", uiMode: "advanced" },
+        ui: { ...DEFAULT_CONFIG.ui, theme: "dark" },
       },
     });
 
@@ -909,11 +846,10 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
       expect(colors.triggerBg).toBe(colors.inputBg);
       await page.keyboard.press("Escape");
 
-      await settingsButton(page).click();
-      const settingsDialog = page.getByRole("dialog", { name: text("settings.title") });
+      const settingsDialog = await openSettings(page);
       await expect(settingsDialog).toBeVisible();
       const rangeAppearance = await settingsDialog
-        .locator("#ui-volume")
+        .locator("#memory-slider")
         .evaluate((el) => getComputedStyle(el).appearance);
       expect(rangeAppearance).toBe("none");
     });
@@ -922,7 +858,7 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
   test.describe("forced-colors high contrast menu items", () => {
     test.use({ backendConfig: { runs: { survival: "playing" } } });
 
-    test("forced-colors keeps disabled items opaque and overrides highlighted child text color", async ({
+    test("forced-colors overrides highlighted child text color in dock menus", async ({
       page,
       openApp,
     }) => {
@@ -932,10 +868,6 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
       await profileTrigger(page).click();
       const menu = page.getByRole("menu");
       await expect(menu).toBeVisible();
-      const disabledItem = menu.getByRole("menuitem", { name: text("profile.remove") });
-      await expect(disabledItem).toBeDisabled();
-      const disabledOpacity = await disabledItem.evaluate((el) => getComputedStyle(el).opacity);
-      expect(disabledOpacity).toBe("1");
 
       const radioItem = menu.getByRole("menuitemradio", { name: /Survival/ });
       await radioItem.focus();
@@ -959,7 +891,7 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
   test.describe("light theme segmented hover response", () => {
     test.use({
       backendConfig: {
-        ui: { ...DEFAULT_CONFIG.ui, theme: "light", uiMode: "advanced" },
+        ui: { ...DEFAULT_CONFIG.ui, theme: "light" },
       },
     });
 
@@ -968,34 +900,33 @@ test.describe("visual accessibility and reduced-motion regressions", () => {
       openApp,
     }) => {
       await openApp();
-      await settingsButton(page).click();
-      const dialog = page.getByRole("dialog", { name: text("settings.title") });
+      const dialog = await openSettings(page);
       await expect(dialog).toBeVisible();
 
-      const onExitGroup = dialog.getByRole("radiogroup", {
-        name: text("settings.onExit"),
+      const themeGroup = dialog.getByRole("radiogroup", {
+        name: text("settings.theme"),
       });
-      const stayHidden = onExitGroup.getByRole("radio", {
-        name: text("settings.onExit.hidden"),
+      const darkTheme = themeGroup.getByRole("radio", {
+        name: text("settings.theme.dark"),
       });
-      await expect(stayHidden).toHaveAttribute("aria-checked", "false");
+      await expect(darkTheme).toHaveAttribute("aria-checked", "false");
 
-      const rest = await stayHidden.evaluate((el) => ({
+      const rest = await darkTheme.evaluate((el) => ({
         bg: getComputedStyle(el).backgroundColor,
         color: getComputedStyle(el).color,
       }));
       expect(rest.bg).toBe("rgba(0, 0, 0, 0)");
 
-      await stayHidden.hover();
+      await darkTheme.hover();
       await expect
         .poll(() =>
-          stayHidden.evaluate((el) => ({
+          darkTheme.evaluate((el) => ({
             bg: getComputedStyle(el).backgroundColor,
             color: getComputedStyle(el).color,
           })),
         )
         .not.toEqual(rest);
-      const hovered = await stayHidden.evaluate((el) => ({
+      const hovered = await darkTheme.evaluate((el) => ({
         bg: getComputedStyle(el).backgroundColor,
         color: getComputedStyle(el).color,
       }));

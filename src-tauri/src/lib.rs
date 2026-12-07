@@ -51,7 +51,6 @@ pub mod window_fit;
 
 use portable::root::LAYOUT_VERSION;
 use portable::{PortableRoot, RootLock};
-use serde::Serialize;
 use startup_text::StartupMessage;
 use tauri::Manager;
 
@@ -63,27 +62,17 @@ pub struct AppState {
     pub(crate) webview_version: String,
 }
 
-#[derive(Serialize)]
-struct PortableStatus {
-    layout_version: u32,
-    webview: webview::RuntimeSource,
-    webview_version: String,
-    vault_present: bool,
-    account_count: usize,
-}
-
-/// Non-sensitive diagnostics. Deliberately returns no absolute paths.
-#[tauri::command]
-fn portable_status(state: tauri::State<'_, AppState>) -> PortableStatus {
-    PortableStatus {
-        layout_version: LAYOUT_VERSION,
-        webview: state.webview,
-        webview_version: state.webview_version.clone(),
-        vault_present: vault::Vault::exists(&state.root.vault_file()),
-        account_count: accounts::AccountsFile::load(&state.root.accounts_file())
-            .map(|a| a.accounts.len())
-            .unwrap_or(0),
+fn wake_main_window(app_handle: &tauri::AppHandle) {
+    app_handle
+        .state::<launch_cmd::LaunchState>()
+        .set_exit_when_idle(false);
+    webview::resume_window(app_handle);
+    if let Some(w) = app_handle.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
     }
+    glass::resume(app_handle);
 }
 
 pub fn run() {
@@ -125,6 +114,26 @@ pub fn run() {
             startup::fail(id, Some(root.path()), Some(&e.to_string()))
         }
     };
+    let wake_target: std::sync::Arc<std::sync::Mutex<(Option<tauri::AppHandle>, bool)>> =
+        std::sync::Arc::new(std::sync::Mutex::new((None, false)));
+    {
+        let wake_target = std::sync::Arc::clone(&wake_target);
+        startup::spawn_wake_listener(root.path(), move || {
+            let handle = {
+                let mut slot = wake_target.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.0.clone() {
+                    Some(h) => Some(h),
+                    None => {
+                        slot.1 = true;
+                        None
+                    }
+                }
+            };
+            if let Some(app_handle) = handle {
+                wake_main_window(&app_handle);
+            }
+        });
+    }
     root.ensure_layout().unwrap_or_else(|e| {
         let id = match e {
             portable::root::RootError::NotWritable(_) => StartupMessage::FolderNotWritable,
@@ -217,13 +226,21 @@ pub fn run() {
         net::HttpFetcher::new(loaders::official_policy()).map_err(|e| e.to_string()),
     )
     .with_locks(profile_locks.clone());
-    let accounts_state = accounts_api::AccountsState::new(root.accounts_file()).with_skins(
-        skin::SkinCache::new(root.cache_dir().join("skins")),
-        net::HttpFetcher::new(download_policy::DownloadPolicy::new(
-            download_policy::DEFAULT_ALLOWED_HOSTS,
-        ))
-        .map_err(|e| e.to_string()),
-    );
+    let accounts_state = accounts_api::AccountsState::new(root.accounts_file())
+        .with_skins(
+            skin::SkinCache::new(root.cache_dir().join("skins")),
+            net::HttpFetcher::new(download_policy::DownloadPolicy::new(
+                download_policy::DEFAULT_ALLOWED_HOSTS,
+            ))
+            .map_err(|e| e.to_string()),
+        )
+        .with_capes(
+            skin::CapeCache::new(root.cache_dir().join("capes")),
+            net::HttpFetcher::new(download_policy::DownloadPolicy::new(
+                download_policy::DEFAULT_ALLOWED_HOSTS,
+            ))
+            .map_err(|e| e.to_string()),
+        );
     let auth_state = auth::AuthState::new(
         root.vault_file(),
         net::HttpFetcher::for_auth(download_policy::DownloadPolicy::new(
@@ -257,7 +274,6 @@ pub fn run() {
     };
 
     let root_for_errors = state.root.path().to_path_buf();
-    let wake_root = root_for_errors.clone();
     let result = tauri::Builder::default()
         .on_window_event(|window, event| match event {
             // Closing the window while Minecraft runs must not end the game or lose its playtime:
@@ -327,12 +343,10 @@ pub fn run() {
         .manage(launch_state)
         .manage(game_embed::EmbedState::new())
         .invoke_handler(tauri::generate_handler![
-            portable_status,
             ui_settings::get_ui_settings,
             ui_settings::set_sound_settings,
             ui_settings::set_last_phrase,
             ui_settings::set_language,
-            ui_settings::set_ui_mode,
             ui_settings::set_theme,
             ui_settings::set_reduced_motion,
             ui_settings::set_transparency,
@@ -358,11 +372,7 @@ pub fn run() {
             profiles::get_loader_options,
             profiles::create_profile,
             profiles::rename_profile,
-            profiles::set_profile_memory,
             profiles::set_profile_version,
-            profiles::duplicate_profile,
-            profiles::set_profile_resolution,
-            profiles::set_profile_jvm_args,
             profiles::open_profile_folder,
             profiles::open_instances_folder,
             profiles::restore_profile,
@@ -372,15 +382,15 @@ pub fn run() {
             accounts_api::remove_account,
             appearance_cmd::account_appearance,
             appearance_cmd::set_account_skin,
-            appearance_cmd::reset_account_skin,
+            appearance_cmd::set_account_skin_variant,
             appearance_cmd::set_account_cape,
             auth::vault_status,
             auth::create_vault,
             auth::unlock_vault,
             vault_recovery::reset_vault,
             auth::begin_sign_in,
+            auth::begin_device_sign_in,
             auth::cancel_sign_in,
-            auth::refresh_account,
             prepare_cmd::prepare_profile,
             prepare_cmd::remove_profile,
             prepare_cmd::cancel_prepare,
@@ -422,11 +432,14 @@ pub fn run() {
                 .first()
                 .cloned()
                 .ok_or("tauri.conf.json defines no window")?;
+            let wanted_visible = cfg.visible;
+            cfg.visible = false;
             if placement.is_some() {
                 cfg.center = false;
             }
             cfg.background_color = Some(glass::opaque_background(initial_dark));
             let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+                .visible(false)
                 .data_directory(webview_dir)
                 .maximizable(false)
                 .fullscreen(false);
@@ -440,24 +453,29 @@ pub fn run() {
                 let _ = window.set_position(tauri::Position::Physical(
                     tauri::PhysicalPosition::new(p.x as i32, p.y as i32),
                 ));
+                let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+                    p.min_width,
+                    p.min_height,
+                ))));
+                let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    p.width, p.height,
+                )));
+            }
+            glass::refresh(app.handle());
+            if wanted_visible {
+                let _ = window.show();
             }
 
-            let app_handle = app.handle().clone();
-            startup::spawn_wake_listener(&wake_root, move || {
-                app_handle
-                    .state::<launch_cmd::LaunchState>()
-                    .set_exit_when_idle(false);
-                webview::resume_window(&app_handle);
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
-                glass::resume(&app_handle);
-            });
+            let pending_wake = {
+                let mut slot = wake_target.lock().unwrap_or_else(|e| e.into_inner());
+                slot.0 = Some(app.handle().clone());
+                std::mem::replace(&mut slot.1, false)
+            };
+            if pending_wake {
+                wake_main_window(app.handle());
+            }
 
             launch_cmd::reattach_live_sessions(app.handle());
-            glass::refresh(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!());

@@ -36,15 +36,9 @@ async function expectVerifyGated(page: Page, profileName: string, gated: boolean
   await profileTrigger(page).click();
   const menu = page.locator('[role="menu"][data-open]');
   await expect(menu).toBeVisible();
-  const menuVerify = menu.getByRole("menuitem", { name: text("profile.verify") });
-  if (gated) {
-    await expect(menuVerify).toHaveAttribute("data-disabled", /.*/);
-  } else {
-    await expect(menuVerify).not.toHaveAttribute("data-disabled", /.*/);
-  }
 
-  await menu.getByRole("menuitem", { name: text("profile.settings") }).click();
-  const dialog = page.getByRole("dialog", { name: profileName });
+  await menu.getByRole("menuitem", { name: text("profile.manage", { name: profileName }) }).click();
+  const dialog = page.getByRole("dialog", { name: text("profileModal.details") });
   await expect(dialog).toBeVisible();
   const modalVerify = dialog.getByRole("button", { name: text("profile.verify") });
   if (gated) {
@@ -59,11 +53,11 @@ async function expectVerifyGated(page: Page, profileName: string, gated: boolean
 async function submitCreateProfile(page: Page, name: string): Promise<void> {
   const dialog = page.getByRole("dialog", { name: text("create.title") });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("combobox", { name: text("create.mcVersion") })).toContainText(
+  await expect(dialog.getByRole("combobox", { name: text("create.versionShort") })).toContainText(
     "1.21.4",
   );
   await dialog.getByLabel(text("create.name")).fill(name);
-  await dialog.getByRole("button", { name: text("create.submit") }).click();
+  await dialog.getByRole("button", { name: text("create.submitShort") }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 }
 
@@ -219,7 +213,10 @@ test.describe("an account that must sign in again", () => {
       await expect(playButton(page)).toHaveText(text("play.signIn"));
       await playButton(page).click();
 
-      await expect(page.getByRole("dialog", { name: text("signin.againTitle") })).toBeVisible();
+      const dialog = page.getByRole("dialog", { name: text("signin.againTitle") });
+      await expect(dialog).toBeVisible();
+      expect(await backend.calls("begin_sign_in")).toHaveLength(0);
+      await dialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
       await expect
         .poll(async () => (await backend.calls("begin_sign_in")).map((c) => c.args))
         .toEqual([{ accountId: ALEX.id }]);
@@ -300,7 +297,7 @@ test.describe("an account that must sign in again", () => {
       .click();
     const accountDialog = page.getByRole("dialog", { name: BLAKE.username });
     await expect(accountDialog).toBeVisible();
-    await accountDialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await accountDialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await accountDialog.getByRole("button", { name: text("accountModal.remove") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 

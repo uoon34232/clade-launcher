@@ -1,6 +1,27 @@
+import type { Page } from "@playwright/test";
 import { CREATIVE, DEFAULT_CONFIG, FRESH, SURVIVAL } from "./support/fixtures";
 import { expect, test } from "./support/test";
-import { playButton, profileTrigger, settingsButton, text, textRu } from "./support/ui";
+import { openSettings, playButton, profileTrigger, text, textRu } from "./support/ui";
+
+async function openRemoveDialog(page: Page, profileName: string, ru = false) {
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await profileTrigger(page).click();
+  await page
+    .getByRole("menuitem", {
+      name: (ru ? textRu : text)("profile.manage", { name: profileName }),
+    })
+    .click();
+  const profileDialog = page.getByRole("dialog");
+  await expect(profileDialog).toBeVisible();
+  await profileDialog
+    .getByRole("button", { name: (ru ? textRu : text)("profileModal.removeShort") })
+    .click();
+  const removeDialog = page.getByRole("dialog", {
+    name: (ru ? textRu : text)("removeProfile.title", { profile: profileName }),
+  });
+  await expect(removeDialog).toBeVisible();
+  return removeDialog;
+}
 
 test.describe("Remove from Clade", () => {
   test("asks first, keeps the files (says so), enforces focus/Escape/backdrop, and removes only the selected profile", async ({
@@ -10,18 +31,11 @@ test.describe("Remove from Clade", () => {
   }) => {
     await openApp();
     await profileTrigger(page).click();
-    // pinned and visually separated, with no buttons on the profile rows
-    await expect(page.getByRole("menuitem")).toHaveText([
-      text("profile.create"),
-      text("profile.settings"),
-      text("profile.openFolder"),
-      text("profile.verify"),
-      text("profile.remove"),
-    ]);
-    await expect(page.locator('[data-slot="dropdown-menu-content"] button')).toHaveCount(0);
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
+    await expect(page.getByRole("menuitem")).toHaveCount(4); // 3 Manage items + Create profile
+    await expect(page.getByRole("menuitem", { name: text("profile.create") })).toBeVisible();
+    await page.keyboard.press("Escape");
 
-    const dialog = page.getByRole("dialog");
+    const dialog = await openRemoveDialog(page, SURVIVAL.name);
     await expect(dialog).toContainText(text("removeProfile.title", { profile: SURVIVAL.name }));
     await expect(dialog).toContainText(text("removeProfile.body"));
     await expect(dialog.getByRole("button", { name: text("common.cancel") })).toBeFocused();
@@ -36,25 +50,18 @@ test.describe("Remove from Clade", () => {
     expect(await backend.calls("remove_profile")).toHaveLength(0);
 
     // Escape closes the dialog without calling `remove_profile`.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await expect(dialog).toBeVisible();
+    await openRemoveDialog(page, SURVIVAL.name);
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(await backend.calls("remove_profile")).toHaveLength(0);
 
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: text("removeProfile.confirm") })
-      .click();
+    const confirmDialog = await openRemoveDialog(page, SURVIVAL.name);
+    await confirmDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect
       .poll(async () => (await backend.calls("remove_profile")).map((c) => c.args))
       .toEqual([{ id: SURVIVAL.id }]);
 
-    // immediately gone, another profile selected, no reload; the others are untouched
     await expect(profileTrigger(page)).toHaveAccessibleName(
       text("profile.trigger", { label: CREATIVE.name }),
     );
@@ -72,10 +79,7 @@ test.describe("Remove from Clade", () => {
   }) => {
     await openApp();
     for (const profile of [SURVIVAL, CREATIVE, FRESH]) {
-      await profileTrigger(page).click();
-      await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-      const dialog = page.getByRole("dialog");
-      await expect(dialog).toContainText(text("removeProfile.title", { profile: profile.name }));
+      const dialog = await openRemoveDialog(page, profile.name);
       await dialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
     }
@@ -89,15 +93,13 @@ test.describe("Remove from Clade", () => {
 
   test("is worded in Russian", async ({ page, openApp }) => {
     await openApp();
-    await settingsButton(page).click();
+    await openSettings(page);
     await page
       .getByRole("dialog", { name: text("settings.title") })
       .getByRole("radio", { name: "Русский" })
       .click();
     await page.getByRole("button", { name: textRu("common.done") }).click();
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: textRu("profile.remove") }).click();
-    const dialog = page.getByRole("dialog");
+    const dialog = await openRemoveDialog(page, SURVIVAL.name, true);
     await expect(dialog).toContainText(`Убрать «${SURVIVAL.name}» из Clade?`);
     await expect(dialog).toContainText(textRu("removeProfile.body"));
   });
@@ -109,10 +111,7 @@ test.describe("Remove from Clade", () => {
   }) => {
     await openApp();
 
-    // RemoveProfileDialog error codes: stays open, renders alert, supports Cancel and retry.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    const removeDialog = page.getByRole("dialog");
+    const removeDialog = await openRemoveDialog(page, SURVIVAL.name);
     await backend.failNext("remove_profile", "remove_failed");
     await removeDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(removeDialog.getByRole("alert")).toHaveText(text("error.profile.remove_failed"));
@@ -120,32 +119,25 @@ test.describe("Remove from Clade", () => {
     await removeDialog.getByRole("button", { name: text("common.cancel") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
+    const retryDialog = await openRemoveDialog(page, SURVIVAL.name);
     for (const code of ["remove_refused", "already_running", "busy", "not_found"] as const) {
       await backend.failNext("remove_profile", code);
-      await removeDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
-      await expect(removeDialog.getByRole("alert")).toHaveText(text(`error.profile.${code}`));
-      await expect(removeDialog).toBeVisible();
+      await retryDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
+      await expect(retryDialog.getByRole("alert")).toHaveText(text(`error.profile.${code}`));
+      await expect(retryDialog).toBeVisible();
     }
-    // Retry succeeds and clears the dialog.
-    await removeDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
+    await retryDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     // Remove Creative too so two profiles sit in Removed profiles.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: text("removeProfile.confirm") })
-      .click();
+    const creativeRemove = await openRemoveDialog(page, CREATIVE.name);
+    await creativeRemove.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     await profileTrigger(page).click();
     await page.getByRole("menuitem", { name: text("profile.removedMenu", { count: 2 }) }).click();
     const removedDialog = page.getByRole("dialog", { name: text("removedProfiles.title") });
 
-    // Open-folder failure renders alert, keeps dialog open, and clears on retry.
     await backend.failNext("open_removed_profiles_folder", "open_failed");
     await removedDialog.getByRole("button", { name: text("removedProfiles.openFolder") }).click();
     await expect(removedDialog.getByRole("alert")).toHaveText(text("error.profile.open_failed"));
@@ -153,7 +145,6 @@ test.describe("Remove from Clade", () => {
     await removedDialog.getByRole("button", { name: text("removedProfiles.openFolder") }).click();
     await expect(removedDialog.getByRole("alert")).toHaveCount(0);
 
-    // Restore failures keep dialog open and list intact; retry restores cleanly.
     for (const code of ["restore_failed", "not_found"] as const) {
       await backend.failNext("restore_profile", code);
       await removedDialog
@@ -182,10 +173,7 @@ test.describe("Remove from Clade", () => {
   }) => {
     await openApp();
 
-    // RemoveProfileDialog busy/locked state.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    const removeDialog = page.getByRole("dialog");
+    const removeDialog = await openRemoveDialog(page, SURVIVAL.name);
     await backend.holdNext("remove_profile");
     await removeDialog.getByRole("button", { name: text("removeProfile.confirm") }).click();
 
@@ -203,20 +191,14 @@ test.describe("Remove from Clade", () => {
       text("profile.trigger", { label: CREATIVE.name }),
     );
 
-    // Remove Creative so two rows appear in RemovedProfilesDialog.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: text("removeProfile.confirm") })
-      .click();
+    const creativeRemove = await openRemoveDialog(page, CREATIVE.name);
+    await creativeRemove.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     await profileTrigger(page).click();
     await page.getByRole("menuitem", { name: text("profile.removedMenu", { count: 2 }) }).click();
     const removedDialog = page.getByRole("dialog", { name: text("removedProfiles.title") });
 
-    // RemovedProfilesDialog busy/locked state.
     await backend.holdNext("restore_profile");
     await removedDialog
       .getByRole("button", { name: text("removedProfiles.restore") })
@@ -257,13 +239,8 @@ test.describe("Remove from Clade", () => {
     await page.setViewportSize({ width: 960, height: 600 });
     await openApp();
 
-    // Remove Survival, then open Removed profiles (1)… and restore it back.
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: text("removeProfile.confirm") })
-      .click();
+    const r1 = await openRemoveDialog(page, SURVIVAL.name);
+    await r1.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     await profileTrigger(page).click();
@@ -283,29 +260,22 @@ test.describe("Remove from Clade", () => {
     );
     // Removed profiles menu item disappears once no removed profiles remain.
     await profileTrigger(page).click();
-    await expect(page.getByRole("menuitem")).toHaveText([
-      text("profile.create"),
-      text("profile.settings"),
-      text("profile.openFolder"),
-      text("profile.verify"),
-      text("profile.remove"),
-    ]);
+    await expect(page.getByRole("menuitem", { name: text("profile.create") })).toBeVisible();
+    await expect(page.locator('[role="menu"]:focus, [role="menu"]:focus-within')).toHaveCount(1);
+    await expect(page.getByRole("menuitem", { name: /Removed profiles/ })).toHaveCount(0);
     await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
 
     // Remove Survival again, create a new profile with the same name, then restore -> "Survival (2)".
-    await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: text("removeProfile.confirm") })
-      .click();
+    const r2 = await openRemoveDialog(page, SURVIVAL.name);
+    await r2.getByRole("button", { name: text("removeProfile.confirm") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     await profileTrigger(page).click();
     await page.getByRole("menuitem", { name: text("profile.create") }).click();
     const create = page.getByRole("dialog", { name: text("create.title") });
     await create.getByLabel(text("create.name")).fill(SURVIVAL.name);
-    await create.getByRole("button", { name: text("create.submit") }).click();
+    await create.getByRole("button", { name: text("create.submitShort") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     await profileTrigger(page).click();
@@ -320,20 +290,16 @@ test.describe("Remove from Clade", () => {
     );
 
     // Switch to Russian, remove every profile, and open Removed profiles from the empty-state notice.
-    await settingsButton(page).click();
+    await openSettings(page);
     await page
       .getByRole("dialog", { name: text("settings.title") })
       .getByRole("radio", { name: "Русский" })
       .click();
     await page.getByRole("button", { name: textRu("common.done") }).click();
 
-    for (let i = 0; i < 4; i++) {
-      await profileTrigger(page).click();
-      await page.getByRole("menuitem", { name: textRu("profile.remove") }).click();
-      await page
-        .getByRole("dialog")
-        .getByRole("button", { name: textRu("removeProfile.confirm") })
-        .click();
+    for (const name of ["Survival (2)", CREATIVE.name, FRESH.name, SURVIVAL.name]) {
+      const d = await openRemoveDialog(page, name, true);
+      await d.getByRole("button", { name: textRu("removeProfile.confirm") }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
     }
 
@@ -348,7 +314,7 @@ test.describe("Remove from Clade", () => {
       .getByRole("button", { name: textRu("removedProfiles.restore") })
       .first()
       .click();
-    await expect(ruDialog).toBeVisible(); // 3 removed profiles still remain
+    await expect(ruDialog).toBeVisible();
     await expect(ruDialog.getByRole("listitem")).toHaveCount(3);
     await ruDialog.getByRole("button", { name: textRu("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -362,10 +328,16 @@ test.describe("Remove from Clade", () => {
   test.describe("when the selected profile is running", () => {
     test.use({ backendConfig: { runs: { survival: "playing" } } });
 
-    test("disables Remove from Clade in the dock menu", async ({ page, openApp }) => {
+    test("disables Remove in ProfileDialog", async ({ page, openApp }) => {
       await openApp();
       await profileTrigger(page).click();
-      await expect(page.getByRole("menuitem", { name: text("profile.remove") })).toBeDisabled();
+      await page
+        .getByRole("menuitem", { name: text("profile.manage", { name: SURVIVAL.name }) })
+        .click();
+      const dialog = page.getByRole("dialog");
+      await expect(
+        dialog.getByRole("button", { name: text("profileModal.removeShort") }),
+      ).toBeDisabled();
     });
   });
 
@@ -377,16 +349,12 @@ test.describe("Remove from Clade", () => {
       openApp,
     }) => {
       await openApp();
-      await profileTrigger(page).click();
-      await page.getByRole("menuitem", { name: text("profile.remove") }).click();
-      await page
-        .getByRole("dialog")
-        .getByRole("button", { name: text("removeProfile.confirm") })
-        .click();
+      const d = await openRemoveDialog(page, SURVIVAL.name);
+      await d.getByRole("button", { name: text("removeProfile.confirm") }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(page.getByText(text("removedProfiles.emptyNotice", { count: 1 }))).toBeVisible();
 
-      await settingsButton(page).click();
+      await openSettings(page);
       await page
         .getByRole("dialog", { name: text("settings.title") })
         .getByRole("radio", { name: "Русский" })

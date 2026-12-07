@@ -7,6 +7,7 @@ import {
   headlineSettled,
   playButton,
   profileTrigger,
+  openSettings,
   settingsButton,
   text,
   textRu,
@@ -252,7 +253,7 @@ test.describe("home", () => {
     const shownEn = ((await headline(page).textContent()) ?? "").trim();
     const phraseId = phraseIdOf(shownEn);
 
-    await settingsButton(page).click();
+    await openSettings(page);
     await page.getByRole("radio", { name: "Русский" }).click();
     await page.getByRole("button", { name: textRu("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -260,7 +261,7 @@ test.describe("home", () => {
     await expect(headline(page)).toHaveText(textRu(`phrase.${phraseId}`));
     expect((await backend.state()).ui.lastPhrase).toBe(phraseId);
 
-    await settingsButton(page).click();
+    await openSettings(page);
     await page.getByRole("radio", { name: "English" }).click();
     await page.getByRole("button", { name: text("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -620,7 +621,7 @@ test.describe("layout", () => {
   }) => {
     await page.setViewportSize({ width: 960, height: 600 });
     await openApp();
-    await settingsButton(page).click();
+    await openSettings(page);
     await page.getByRole("radio", { name: "Русский" }).click();
     await page.getByRole("button", { name: textRu("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);

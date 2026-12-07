@@ -11,8 +11,8 @@ To start
  1. Extract the whole ZIP to a normal folder. Do not run Clade.exe from inside the ZIP.
  2. Run Clade.exe.
 
-Preview build, not code-signed
- - This is an early Preview and it is not code-signed.
+Open-source build, not code-signed
+ - Clade is an open-source portable build and is not code-signed.
  - Windows SmartScreen may warn about Clade.exe.
  - Windows 11 Smart App Control, when it runs in enforcement mode, may block Clade.exe completely and
    may offer no "Run anyway" option. Please do not disable or bypass Smart App Control, Defender or any
@@ -29,10 +29,12 @@ Tips
  - Use an NTFS or exFAT drive. FAT32 cannot hold files larger than 4 GB. On Windows 10, an NTFS folder
    uses Clade's bundled WebView2 directly, whereas an exFAT drive uses the PC's installed WebView2
    runtime (so prefer NTFS if a Windows 10 PC may not have WebView2 installed).
- - Clade offers Light and Dark ("Graphite Paper") themes (or Follow Windows) in Settings. On Windows 10,
-   where Windows 11's Mica backdrop is unavailable, Clade uses its opaque Light or Dark paper window look.
- - Updates are checked only when you ask: open Settings > "Check for updates" to inspect new releases
-   and download, verify, and apply portable updates in-app while keeping your data and profiles.
+ - Clade offers Auto, Light ("Warm Paper") and Dark ("Graphite Paper") themes in Settings. On Windows 10
+   and Windows 11 21H2, where Windows 11's Mica backdrop is unavailable, Clade uses its opaque Light or
+   Dark paper window look.
+ - Updates are checked only when you ask: open Settings > "Update" (the "v{{VERSION}} · Update" button in
+   the footer) to inspect new releases and download, verify, and apply portable updates in-app while
+   keeping your data and profiles.
  - For the best compatibility with older Minecraft and Java versions, keep the folder in a reasonably
    short path that uses only English letters, digits and plain punctuation (for example D:\Clade-Launcher).
  - Microsoft may ask you to sign in again, on any computer.
@@ -42,9 +44,9 @@ Tips
 
 Reporting a bug
  - https://github.com/uoon34232/clade-launcher/issues/new/choose
- - Say which Clade and Windows version you use, what happened and how to reproduce it. Settings >
-   "Export diagnostics" saves a redacted ZIP under logs\diagnostics next to Clade.exe; look through
-   it before you attach it.
+ - Say which Clade and Windows version you use, what happened and how to reproduce it. Settings > More
+   actions (...) > "Export diagnostics" saves a redacted ZIP under logs\diagnostics next to Clade.exe;
+   look through it before you attach it.
  - Never post passwords, Microsoft sign-in codes, tokens, callback addresses or vault files.
  - Security problems: see SECURITY.md in the project repository, not a public issue.
 

@@ -1,6 +1,6 @@
 # Contributing to Clade Launcher
 
-Clade Launcher is in pre-release development and its source code is public. Contributions are welcome when they fit the product direction below.
+Clade Launcher (`1.0`) is an open-source portable launcher and its source code is public. Contributions are welcome when they fit the product direction below.
 
 Participation in this project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
@@ -8,7 +8,7 @@ Participation in this project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 - report reproducible launcher bugs;
 - point out documentation problems;
-- test public preview builds when they become available;
+- test public releases and release candidates on Windows 10 and Windows 11;
 - propose focused improvements that fit Clade's product direction.
 
 Please avoid opening requests for a built-in mod marketplace, advertising feed, account bypass, cracked/offline authentication, or unrelated platform expansion. Those conflict with the current project scope.

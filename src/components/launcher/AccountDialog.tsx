@@ -1,11 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { DialogTitle } from "@/components/ui/dialog";
 import type { Account, AccountsApi, AccountsSnapshot } from "@/lib/accounts/api";
 import { useT } from "@/lib/i18n";
 import { describeError } from "@/lib/i18n/errors";
 import { playSound } from "@/lib/sound/soundService";
+import { cn } from "@/lib/utils";
 import { AccountAppearance } from "./AccountAppearance";
-import { Modal, ModalFooter, ModalHeader, ModalSection } from "./Modal";
-import { BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_QUIET, BUTTON_SOFT } from "./modalStyles";
+import { Modal } from "./Modal";
+import {
+  BUTTON_PRIMARY,
+  BUTTON_SMALL_DANGER,
+  BUTTON_SMALL_QUIET,
+  BUTTON_SOFT,
+} from "./modalStyles";
 import { PlayerHead } from "./PlayerHead";
 
 interface Props {
@@ -20,10 +27,8 @@ interface Props {
 }
 
 /**
- * Everything about one Minecraft Java account, and nothing else: profile, skin, cape, removal.
- * Skin and cape changes are made on the account itself through Mojang's authenticated profile
- * service (see `profile_service.rs` and `AccountAppearance`), so they show up in the game and the
- * official launcher too.
+ * Minimalist account sheet: head + username, one skin row, open 3D cape carousel, and Sign out /
+ * Done. No nested boxes, no UUID clutter, no extra descriptions.
  */
 export function AccountDialog({
   account,
@@ -34,18 +39,12 @@ export function AccountDialog({
   onVaultReset,
   api,
 }: Props) {
-  // Keep the last account while the closing animation runs.
   const [shown, setShown] = useState(account);
   const open = account !== null;
   const [wasOpen, setWasOpen] = useState(open);
   const [session, setSession] = useState(0);
   const doneRef = useRef<HTMLButtonElement>(null);
-  // Lives here, not in the body, so the modal can ignore Escape and the backdrop while the removal
-  // is being confirmed: only Keep or Remove answer it. A closed dialog or another account starts over.
   const [confirming, setConfirming] = useState(false);
-  // The same for the "restore the default skin?" question inside the appearance section.
-  const [confirmingReset, setConfirmingReset] = useState(false);
-  // ...and the "Start fresh?" question of a forgotten passphrase.
   const [recovering, setRecovering] = useState(false);
 
   const accountChanged = account !== null && account.id !== shown?.id;
@@ -54,12 +53,10 @@ export function AccountDialog({
     if (open) {
       setSession((n) => n + 1);
       setConfirming(false);
-      setConfirmingReset(false);
       setRecovering(false);
     }
   } else if (accountChanged) {
     setConfirming(false);
-    setConfirmingReset(false);
     setRecovering(false);
   }
   if (account && account !== shown) setShown(account);
@@ -69,9 +66,10 @@ export function AccountDialog({
     <Modal
       open={open}
       onOpenChange={(o) => !o && onClose()}
-      size="md"
+      size="sm"
+      className="!px-6 !py-5 sm:max-w-[24.5rem]"
       initialFocus={doneRef}
-      locked={open && (confirming || confirmingReset || recovering)}
+      locked={open && (confirming || recovering)}
     >
       {current && (
         <Body
@@ -80,8 +78,6 @@ export function AccountDialog({
           open={open}
           confirming={confirming}
           setConfirming={setConfirming}
-          confirmingReset={confirmingReset}
-          setConfirmingReset={setConfirmingReset}
           recovering={recovering}
           setRecovering={setRecovering}
           capabilities={capabilities}
@@ -102,8 +98,6 @@ function Body({
   open,
   confirming,
   setConfirming,
-  confirmingReset,
-  setConfirmingReset,
   recovering,
   setRecovering,
   capabilities,
@@ -118,8 +112,6 @@ function Body({
   open: boolean;
   confirming: boolean;
   setConfirming: (confirming: boolean) => void;
-  confirmingReset: boolean;
-  setConfirmingReset: (confirming: boolean) => void;
   recovering: boolean;
   setRecovering: (recovering: boolean) => void;
   doneRef: RefObject<HTMLButtonElement | null>;
@@ -136,7 +128,6 @@ function Body({
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   const inFlightRef = useRef(false);
-  const inlineConfirming = confirmingReset || recovering;
 
   useLayoutEffect(() => {
     openRef.current = open;
@@ -165,11 +156,11 @@ function Body({
     if (mode === "reset" && account.needsSignIn) {
       pendingVaultFocus.current = null;
       (signInAgainRef.current ?? doneRef.current)?.focus();
-    } else if (mode === "unlock" && !inlineConfirming) {
+    } else if (mode === "unlock" && !recovering) {
       pendingVaultFocus.current = null;
       doneRef.current?.focus();
     }
-  }, [open, account.needsSignIn, inlineConfirming, unlockFocusSeq, doneRef]);
+  }, [open, account.needsSignIn, recovering, unlockFocusSeq, doneRef]);
 
   const remove = () => {
     if (busy || inFlightRef.current) return;
@@ -202,36 +193,18 @@ function Body({
 
   return (
     <>
-      <ModalHeader title={account.username} description={t("accountModal.description")} />
-
-      <ModalSection title={t("accountModal.profile")}>
-        <div className="flex items-center gap-4">
-          <PlayerHead
-            account={account}
-            className="ring-graphite/10 size-14 shrink-0 rounded-[0.75rem] ring-1"
-          />
-          <dl className="grid min-w-0 flex-1 gap-1 text-[0.875rem]">
-            <div className="flex min-w-0 gap-2">
-              <dt className="text-ink-muted w-14 shrink-0">{t("accountModal.name")}</dt>
-              <dd className="text-graphite truncate">{account.username}</dd>
-            </div>
-            {account.uuid && (
-              <div className="flex min-w-0 gap-2">
-                <dt className="text-ink-muted w-14 shrink-0">{t("accountModal.uuid")}</dt>
-                <dd className="text-graphite truncate select-text">{account.uuid}</dd>
-              </div>
-            )}
-            <div className="flex min-w-0 gap-2">
-              <dt className="text-ink-muted w-14 shrink-0">{t("accountModal.status")}</dt>
-              <dd className="text-graphite">
-                {account.needsSignIn
-                  ? t("accountModal.statusNeedsSignIn")
-                  : t("accountModal.statusSignedIn")}
-              </dd>
-            </div>
-          </dl>
-        </div>
-      </ModalSection>
+      <div className="mb-4 flex items-center gap-3">
+        <PlayerHead
+          account={account}
+          className="ring-graphite/10 size-10 shrink-0 rounded-[0.7rem] ring-1"
+        />
+        <DialogTitle
+          className="min-w-0 flex-1 truncate font-serif text-[1.5rem] leading-tight font-normal tracking-[-0.02em]"
+          style={{ fontVariationSettings: '"opsz" 72, "SOFT" 60' }}
+        >
+          {account.username}
+        </DialogTitle>
+      </div>
 
       <AccountAppearance
         account={account}
@@ -239,8 +212,6 @@ function Body({
         cape={capabilities.cape}
         api={api}
         disabled={confirming || busy}
-        confirmingReset={confirmingReset}
-        setConfirmingReset={setConfirmingReset}
         setRecovering={setRecovering}
         onUnlockFocus={() => {
           pendingVaultFocus.current = "unlock";
@@ -252,54 +223,55 @@ function Body({
         }}
       />
 
-      <ModalFooter>
+      <div className="border-graphite/10 mt-3 border-t pt-3">
         {confirming ? (
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-x-2.5 gap-y-2">
-            <p className="text-graphite mr-auto min-w-[12rem] flex-1 text-[0.8125rem]">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <p className="text-graphite mr-auto min-w-[10rem] flex-1 text-[0.8125rem]">
               {t("accountModal.confirmRemove", { name: account.username })}
             </p>
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              <button
-                ref={keepBtnRef}
-                type="button"
-                autoFocus
-                disabled={busy}
-                className={BUTTON_QUIET}
-                onClick={() => {
-                  playSound("click");
-                  restoreRemoveFocus.current = true;
-                  setError(null);
-                  setConfirming(false);
-                }}
-              >
-                {t("accountModal.keep")}
-              </button>
-              <button type="button" disabled={busy} className={BUTTON_DANGER} onClick={remove}>
-                {busy ? t("accountModal.removing") : t("accountModal.remove")}
-              </button>
-            </div>
+            <button
+              ref={keepBtnRef}
+              type="button"
+              autoFocus
+              disabled={busy}
+              className={BUTTON_SMALL_QUIET}
+              onClick={() => {
+                playSound("click");
+                restoreRemoveFocus.current = true;
+                setError(null);
+                setConfirming(false);
+              }}
+            >
+              {t("accountModal.keepShort")}
+            </button>
+            <button type="button" disabled={busy} className={BUTTON_SMALL_DANGER} onClick={remove}>
+              {busy ? t("accountModal.removing") : t("accountModal.remove")}
+            </button>
           </div>
         ) : (
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-x-2.5 gap-y-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <button
               ref={removeTriggerRef}
               type="button"
-              disabled={inlineConfirming}
-              className={`${BUTTON_DANGER} mr-auto`}
+              disabled={recovering}
+              className={cn(BUTTON_SMALL_DANGER, "mr-auto -ml-2.5 px-2.5 text-[0.875rem]")}
               onClick={() => {
                 playSound("click");
                 setError(null);
                 setConfirming(true);
               }}
             >
-              {t("accountModal.signOutRemove")}
+              {t("accountModal.signOutShort")}
             </button>
             {account.needsSignIn && (
               <button
                 ref={signInAgainRef}
                 type="button"
-                disabled={inlineConfirming}
-                className={BUTTON_PRIMARY}
+                disabled={recovering}
+                className={cn(
+                  BUTTON_PRIMARY,
+                  "min-h-10 rounded-[1rem] px-4 py-1.5 text-[0.875rem]",
+                )}
                 onClick={() => {
                   playSound("click");
                   onSignInAgain(account.id);
@@ -311,8 +283,8 @@ function Body({
             <button
               ref={doneRef}
               type="button"
-              disabled={inlineConfirming}
-              className={BUTTON_SOFT}
+              disabled={recovering}
+              className={cn(BUTTON_SOFT, "min-h-10 rounded-[1rem] px-4 py-1.5 text-[0.875rem]")}
               onClick={() => {
                 playSound("click");
                 onClose();
@@ -322,9 +294,9 @@ function Body({
             </button>
           </div>
         )}
-      </ModalFooter>
+      </div>
       {error && (
-        <p role="alert" className="text-clay-deep mt-3 text-right text-[0.875rem]">
+        <p role="alert" className="text-clay-deep mt-2.5 text-right text-[0.8125rem]">
           {error}
         </p>
       )}

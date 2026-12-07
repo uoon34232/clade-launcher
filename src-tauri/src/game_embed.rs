@@ -27,6 +27,104 @@ pub const EMBED_EVENT: &str = "game-embed-state";
 /// Logical height (CSS pixels at 100% DPI) of the custom Clade header strip in framed mode.
 pub const HEADER_HEIGHT_LOGICAL_PX: i32 = 44;
 
+/// Logical corner radius (DIPs at 96 DPI) matching Windows 11 DWM `DWMWCP_ROUND` window corners.
+pub const HOST_CORNER_RADIUS_LOGICAL_PX: i32 = 8;
+
+/// Computes the physical bottom-corner clip radius matching `host`'s DWM top corners (`0` when
+/// square corners are requested, such as maximized or fullscreen layouts).
+pub fn compute_bottom_corner_radius(dpi: u32, square: bool) -> u32 {
+    if square {
+        return 0;
+    }
+    let scale = (f64::from(dpi.max(48)) / 96.0).clamp(0.5, 4.0);
+    ((f64::from(HOST_CORNER_RADIUS_LOGICAL_PX) * scale).round() as u32).clamp(4, 32)
+}
+
+/// Computes merged horizontal `(left, top, right, bottom)` scanline bands for a `(width, height)`
+/// stage whose top edge is flush-square beneath `WindowChrome` and whose bottom-left and
+/// bottom-right corners match Windows 11's `radius`-px rounded corners.
+pub fn bottom_rounded_bands(width: i32, height: i32, radius: u32) -> Vec<(i32, i32, i32, i32)> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let r = (radius as i32).clamp(0, (w / 2).min(h));
+    if r == 0 {
+        return vec![(0, 0, w, h)];
+    }
+
+    let rf = r as f32;
+    let r2 = rf * rf;
+    let top_flat_end = h - r;
+    let mut bands: Vec<(i32, i32, i32, i32)> = Vec::with_capacity((r as usize) + 1);
+    if top_flat_end > 0 {
+        bands.push((0, 0, w, top_flat_end));
+    }
+
+    for i in 0..r {
+        let y = top_flat_end + i;
+        let dy = (i as f32) + 0.5;
+        let max_dx = (r2 - dy * dy).max(0.0).sqrt();
+        let inset = (rf - max_dx - 0.5).ceil().max(0.0) as i32;
+        let left = inset.min(w / 2);
+        let right = (w - left).max(left);
+        if left >= right {
+            continue;
+        }
+        if let Some(last) = bands.last_mut() {
+            if last.0 == left && last.2 == right && last.3 == y {
+                last.3 = y + 1;
+                continue;
+            }
+        }
+        bands.push((left, y, right, y + 1));
+    }
+    bands
+}
+
+/// Smoothly masks the bottom-left and bottom-right outer corners of a premultiplied BGRA veil
+/// buffer so transition veils never protrude past `host`'s rounded bottom corners.
+pub fn mask_bottom_corners_bgra(buf: &mut [u32], width: i32, height: i32, radius: u32) {
+    if width <= 0 || height <= 0 || radius == 0 {
+        return;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if buf.len() < w.saturating_mul(h) {
+        return;
+    }
+    let r = (radius as usize).min(w / 2).min(h);
+    if r == 0 {
+        return;
+    }
+    let rf = r as f32;
+    let start_y = h - r;
+    for i in 0..r {
+        let y = start_y + i;
+        let dy = (i as f32) + 0.5;
+        let row = &mut buf[y * w..(y + 1) * w];
+        for dx_idx in 0..r {
+            let dx = rf - ((dx_idx as f32) + 0.5);
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (rf + 0.5 - dist).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            for x in [dx_idx, w - 1 - dx_idx] {
+                let px = row[x];
+                if px == 0 || cov <= 0.0 {
+                    row[x] = 0;
+                } else {
+                    let scale = (cov * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                    let a = mul_div_255((px >> 24) & 0xFF, scale);
+                    let cr = mul_div_255((px >> 16) & 0xFF, scale).min(a);
+                    let cg = mul_div_255((px >> 8) & 0xFF, scale).min(a);
+                    let cb = mul_div_255(px & 0xFF, scale).min(a);
+                    row[x] = (a << 24) | (cr << 16) | (cg << 8) | cb;
+                }
+            }
+        }
+    }
+}
+
 const POLL_IDLE: Duration = Duration::from_millis(4);
 const POLL_ACTIVE: Duration = Duration::from_millis(24);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1008,6 +1106,7 @@ struct ActiveSession {
     ui_modified: AtomicBool,
     restored_after_detach: AtomicBool,
     attach_gen: AtomicU64,
+    applied_rgn: AtomicU64,
     prev_host_clipchildren: AtomicBool,
     maximized: AtomicBool,
     attach_win_rect: Mutex<Option<(i32, i32, i32, i32)>>,
@@ -1035,6 +1134,7 @@ impl ActiveSession {
             ui_modified: AtomicBool::new(false),
             restored_after_detach: AtomicBool::new(false),
             attach_gen: AtomicU64::new(0),
+            applied_rgn: AtomicU64::new(u64::MAX),
             prev_host_clipchildren: AtomicBool::new(false),
             maximized: AtomicBool::new(false),
             attach_win_rect: Mutex::new(None),
@@ -1079,6 +1179,7 @@ impl ActiveSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.attach_gen.fetch_add(1, Ordering::AcqRel);
+        self.applied_rgn.store(u64::MAX, Ordering::Release);
         self.game_win.store(0, Ordering::Release);
         self.maximized.store(false, Ordering::Release);
         self.close_requested.store(false, Ordering::Release);
@@ -1340,6 +1441,25 @@ fn with_controller_on_main_thread(
     .is_ok()
 }
 
+/// Clamps a saved `(x, y, width, height)` window rectangle into `work = (wx, wy, ww, wh)` so
+/// restoring after a monitor disconnect or resolution drop never leaves the window off-screen.
+pub fn clamp_rect_to_work_area(
+    rect: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    let (wx, wy, ww, wh) = work;
+    let safe_ww = ww.max(1);
+    let safe_wh = wh.max(1);
+    let cw = w.max(1).min(safe_ww);
+    let ch = h.max(1).min(safe_wh);
+    let max_x = wx.saturating_add(safe_ww.saturating_sub(cw));
+    let max_y = wy.saturating_add(safe_wh.saturating_sub(ch));
+    let cx = x.clamp(wx, max_x.max(wx));
+    let cy = y.clamp(wy, max_y.max(wy));
+    (cx, cy, cw, ch)
+}
+
 #[tauri::command]
 pub fn toggle_game_maximize(app: AppHandle, state: State<'_, EmbedState>) -> GameEmbedStatus {
     let Some(session) = state.current_session() else {
@@ -1347,7 +1467,7 @@ pub fn toggle_game_maximize(app: AppHandle, state: State<'_, EmbedState>) -> Gam
     };
     if !session.attached.load(Ordering::Acquire) {
         return GameEmbedStatus::default();
-    }
+    };
     let next = !session.maximized.load(Ordering::Acquire);
     session.maximized.store(next, Ordering::Release);
 
@@ -1376,8 +1496,17 @@ pub fn toggle_game_maximize(app: AppHandle, state: State<'_, EmbedState>) -> Gam
                             false,
                         );
                         let mc_id = session_clone.game_win.load(Ordering::Acquire);
-                        if mc_id != 0 && win32::is_host_foreground(host_hwnd) {
-                            win32::focus_window(mc_id as usize as win32::HWND);
+                        if mc_id != 0 {
+                            let mc_hwnd = mc_id as usize as win32::HWND;
+                            win32::sync_stage_region_for_layout(
+                                host_hwnd,
+                                mc_hwnd,
+                                &session_clone,
+                                layout.stage,
+                            );
+                            if win32::is_host_foreground(host_hwnd) {
+                                win32::focus_window(mc_hwnd);
+                            }
                         }
                     }
                 }
@@ -1434,6 +1563,15 @@ pub fn on_host_resized(app: &AppHandle) {
                 layout.webview_height,
             );
             win32::sync_stage_bounds_for_layout(host_hwnd, &session, layout.stage, true);
+            let mc_id = session.game_win.load(Ordering::Acquire);
+            if mc_id != 0 {
+                win32::sync_stage_region_for_layout(
+                    host_hwnd,
+                    mc_id as usize as win32::HWND,
+                    &session,
+                    layout.stage,
+                );
+            }
         }
     });
 }
@@ -1714,7 +1852,7 @@ fn try_attach_game_window(
 
         let attached_ok = !session_clone.stop.load(Ordering::Acquire)
             && session_clone.current_attach_gen() == attach_gen
-            && win32::attach_and_place(mc_hwnd, host_hwnd, layout.stage, veil_hwnd);
+            && win32::attach_and_place(mc_hwnd, host_hwnd, layout.stage, veil_hwnd, &session_clone);
         if !attached_ok {
             rollback_attach_ui(
                 host_hwnd,
@@ -1816,8 +1954,10 @@ fn restore_full_webview(
         win32::set_corner_preference(host_hwnd, false);
         let _ = w_clone.set_resizable(true);
         if let Some((x, y, width, height)) = restore_rect {
-            if win32::window_rect(host_hwnd) != Some((x, y, width, height)) {
-                win32::set_window_rect(host_hwnd, x, y, width, height);
+            let (cx, cy, cw, ch) =
+                win32::clamp_window_rect_to_nearest_work_area(x, y, width, height);
+            if win32::window_rect(host_hwnd) != Some((cx, cy, cw, ch)) {
+                win32::set_window_rect(host_hwnd, cx, cy, cw, ch);
             }
         }
 
@@ -1927,24 +2067,45 @@ fn run_watcher_win32(app: AppHandle, session: Arc<ActiveSession>, host_id: u64) 
 
         let mc_hwnd = mc_id as usize as win32::HWND;
         if win32::is_window_iconic(mc_hwnd) {
-            if session.close_requested.swap(false, Ordering::AcqRel) {
-                win32::request_close(mc_hwnd);
+            if session.focus_requested.swap(false, Ordering::AcqRel) {
+                win32::restore_iconic_window(mc_hwnd);
+                delayed_focus_at = Some(std::time::Instant::now() + Duration::from_millis(60));
             }
-            std::thread::sleep(POLL_ACTIVE);
-            continue;
+            if win32::is_window_iconic(mc_hwnd) {
+                if session.close_requested.swap(false, Ordering::AcqRel) {
+                    win32::request_close(mc_hwnd);
+                }
+                let wait = if delayed_focus_at.is_some() {
+                    POLL_IDLE
+                } else {
+                    POLL_ACTIVE
+                };
+                std::thread::sleep(wait);
+                continue;
+            }
         }
         if let Some(layout) = win32::layout_for_host(host_hwnd) {
             if win32::is_game_window_fullscreen(mc_hwnd, host_hwnd, layout.stage) {
                 session.game_fullscreen.store(true, Ordering::Release);
+                win32::clear_stage_region_if_needed(mc_hwnd, &session);
             } else {
                 let exited_fs = session.game_fullscreen.swap(false, Ordering::AcqRel);
                 if exited_fs {
                     win32::clear_topmost(mc_hwnd);
                 }
                 win32::sync_stage_bounds_for_layout(host_hwnd, &session, layout.stage, !exited_fs);
+                win32::sync_stage_region_for_layout(host_hwnd, mc_hwnd, &session, layout.stage);
             }
         }
         if session.game_fullscreen.load(Ordering::Acquire) {
+            if session.focus_requested.swap(false, Ordering::AcqRel)
+                || delayed_focus_at.is_some_and(|t| std::time::Instant::now() >= t)
+            {
+                delayed_focus_at = None;
+                if win32::is_host_foreground(host_hwnd) {
+                    win32::focus_window(mc_hwnd);
+                }
+            }
             if session.close_requested.swap(false, Ordering::AcqRel) {
                 win32::request_close(mc_hwnd);
             }
@@ -1992,11 +2153,12 @@ mod win32 {
         DWMWCP_DONOTROUND,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        GetDC, GetMonitorInfoW, MonitorFromWindow, RedrawWindow, ReleaseDC, ScreenToClient,
-        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+        BitBlt, ClientToScreen, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
+        DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+        RedrawWindow, ReleaseDC, ScreenToClient, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
+        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+        HDC, HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_INVALIDATE,
+        RDW_UPDATENOW, RGN_OR, SRCCOPY,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{
@@ -2005,14 +2167,15 @@ mod win32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         GetClientRect, GetCursorPos, GetForegroundWindow, GetParent, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
-        PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPos, SystemParametersInfoW, UpdateLayeredWindow, GWLP_HINSTANCE, GWLP_HWNDPARENT,
-        GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, IDC_ARROW, MSG, PM_REMOVE,
-        SIZE_MINIMIZED, SPI_GETCLIENTAREAANIMATION, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, ULW_ALPHA, WINDOWPOS,
-        WM_APP, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SIZE,
-        WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_CHILD,
+        GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+        IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, RegisterClassW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+        SystemParametersInfoW, UpdateLayeredWindow, GWLP_HINSTANCE, GWLP_HWNDPARENT, GWL_EXSTYLE,
+        GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, IDC_ARROW, MSG, PM_REMOVE, SIZE_MINIMIZED,
+        SPI_GETCLIENTAREAANIMATION, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE,
+        ULW_ALPHA, WINDOWPOS, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCDESTROY,
+        WM_SIZE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CAPTION, WS_CHILD,
         WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
@@ -2020,10 +2183,11 @@ mod win32 {
     };
 
     use super::{
-        compute_close_frame, compute_framed_layout, compute_reveal_frame, paint_close_bgra_themed,
-        paint_reveal_bgra_themed, stage_to_screen_rect, ActiveSession, CapturedStage, CloseFrame,
-        FramedLayout, RevealFrame, StageBounds, VeilSlot, CLOSE_DURATION_MS, CLOSE_HOLD_MS,
-        REVEAL_DURATION_MS, REVEAL_HOLD_MS,
+        bottom_rounded_bands, compute_bottom_corner_radius, compute_close_frame,
+        compute_framed_layout, compute_reveal_frame, mask_bottom_corners_bgra,
+        paint_close_bgra_themed, paint_reveal_bgra_themed, stage_to_screen_rect, ActiveSession,
+        CapturedStage, CloseFrame, FramedLayout, RevealFrame, StageBounds, VeilSlot,
+        CLOSE_DURATION_MS, CLOSE_HOLD_MS, REVEAL_DURATION_MS, REVEAL_HOLD_MS,
     };
 
     const HWND_TOP: HWND = std::ptr::null_mut();
@@ -2171,6 +2335,15 @@ mod win32 {
         );
         if !state.session.game_fullscreen.load(Ordering::Acquire) {
             sync_stage_bounds_for_layout(hwnd, &state.session, layout.stage, false);
+            let mc_id = state.session.game_win.load(Ordering::Acquire);
+            if mc_id != 0 {
+                sync_stage_region_for_layout(
+                    hwnd,
+                    mc_id as usize as HWND,
+                    &state.session,
+                    layout.stage,
+                );
+            }
         }
     }
 
@@ -2184,6 +2357,15 @@ mod win32 {
             return;
         };
         sync_stage_bounds_for_layout(hwnd, &state.session, layout.stage, true);
+        let mc_id = state.session.game_win.load(Ordering::Acquire);
+        if mc_id != 0 {
+            sync_stage_region_for_layout(
+                hwnd,
+                mc_id as usize as HWND,
+                &state.session,
+                layout.stage,
+            );
+        }
     }
 
     pub(super) fn sync_stage_bounds_for_layout(
@@ -2770,17 +2952,153 @@ mod win32 {
         }
     }
 
+    fn is_win10_cached() -> bool {
+        static IS_WIN10: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_WIN10.get_or_init(crate::system::is_windows_10)
+    }
+
+    pub fn host_bottom_corner_radius(host: HWND, square: bool) -> u32 {
+        if square || is_win10_cached() {
+            return 0;
+        }
+        // SAFETY: reads monitor DPI on live `host`.
+        let dpi = unsafe {
+            if !is_host_alive(host) {
+                return 0;
+            }
+            let raw = GetDpiForWindow(host);
+            if raw == 0 {
+                96
+            } else {
+                raw
+            }
+        };
+        compute_bottom_corner_radius(dpi, false)
+    }
+
+    fn pack_rgn_key(width: i32, height: i32, radius: u32) -> u64 {
+        if radius == 0 {
+            return 0;
+        }
+        let w = width.max(1) as u32 as u64;
+        let h = height.max(1) as u32 as u64;
+        let r = radius.min(255) as u64;
+        (w << 32) | (h << 8) | r
+    }
+
+    unsafe fn create_bottom_rounded_rgn(width: i32, height: i32, radius: u32) -> HRGN {
+        let bands = bottom_rounded_bands(width, height, radius);
+        let mut acc: HRGN = std::ptr::null_mut();
+        for (left, top, right, bottom) in bands {
+            let rect_rgn = CreateRectRgn(left, top, right, bottom);
+            if rect_rgn.is_null() {
+                if !acc.is_null() {
+                    let _ = DeleteObject(acc.cast());
+                }
+                return std::ptr::null_mut();
+            }
+            if acc.is_null() {
+                acc = rect_rgn;
+            } else {
+                let combined = CombineRgn(acc, acc, rect_rgn, RGN_OR);
+                let _ = DeleteObject(rect_rgn.cast());
+                if combined == 0 {
+                    let _ = DeleteObject(acc.cast());
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+        acc
+    }
+
+    unsafe fn apply_stage_rgn_raw(
+        mc: HWND,
+        session: &ActiveSession,
+        width: i32,
+        height: i32,
+        radius: u32,
+        redraw: i32,
+    ) {
+        let key = pack_rgn_key(width, height, radius);
+        if session.applied_rgn.load(Ordering::Acquire) == key {
+            return;
+        }
+        if radius == 0 {
+            if SetWindowRgn(mc, std::ptr::null_mut(), redraw) != 0 {
+                session.applied_rgn.store(0, Ordering::Release);
+            }
+            return;
+        }
+        let hrgn = create_bottom_rounded_rgn(width, height, radius);
+        if !hrgn.is_null() {
+            if SetWindowRgn(mc, hrgn, redraw) != 0 {
+                session.applied_rgn.store(key, Ordering::Release);
+            } else {
+                let _ = DeleteObject(hrgn.cast());
+            }
+        }
+    }
+
+    pub fn clear_stage_region_if_needed(mc: HWND, session: &ActiveSession) {
+        if mc.is_null() || session.applied_rgn.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // SAFETY: clears any custom bottom-corner clip region on live non-hung `mc`.
+        unsafe {
+            if IsWindow(mc) != 0 && IsHungAppWindow(mc) == 0 {
+                apply_stage_rgn_raw(mc, session, 0, 0, 0, 1);
+            }
+        }
+    }
+
+    pub fn sync_stage_region_for_layout(
+        host: HWND,
+        mc: HWND,
+        session: &ActiveSession,
+        stage: StageBounds,
+    ) {
+        if mc.is_null() || !is_host_alive(host) || is_window_iconic(mc) {
+            return;
+        }
+        // SAFETY: skips synchronous region mutation if `mc` is currently hung so UI-thread resize
+        // paths never stall waiting on a frozen `javaw.exe` message queue.
+        if unsafe { IsWindow(mc) == 0 || IsHungAppWindow(mc) != 0 } {
+            return;
+        }
+        let Some((_, _, mw, mh)) = window_rect(mc) else {
+            return;
+        };
+        let Some((_, _, sw, sh)) = stage_screen_rect(host, stage) else {
+            return;
+        };
+        let mid_resize = (mw - sw).abs() > 2 || (mh - sh).abs() > 2;
+        let square = mid_resize
+            || session.maximized.load(Ordering::Acquire)
+            || session.game_fullscreen.load(Ordering::Acquire);
+        let radius = host_bottom_corner_radius(host, square);
+        // SAFETY: deduplicated via `applied_rgn`.
+        unsafe {
+            if IsWindow(mc) != 0 {
+                apply_stage_rgn_raw(mc, session, mw, mh, radius, 1);
+            }
+        }
+    }
+
     pub fn attach_and_place(
         mc: HWND,
         host: HWND,
         b: StageBounds,
         below_veil: Option<HWND>,
+        session: &ActiveSession,
     ) -> bool {
         let Some((sx, sy, sw, sh)) = stage_screen_rect(host, b) else {
             return false;
         };
         // SAFETY: valid live HWNDs belonging to the game window and launcher host.
         unsafe {
+            if IsWindow(mc) == 0 || IsHungAppWindow(mc) != 0 {
+                return false;
+            }
             // Assign ownership before stripping the native frame so a refused owner assignment never
             // leaves the standalone Minecraft window borderless and off the taskbar.
             SetWindowLongPtrW(mc, GWLP_HWNDPARENT, host as isize);
@@ -2806,8 +3124,9 @@ mod win32 {
                 | WS_EX_STATICEDGE;
             SetWindowLongPtrW(mc, GWL_EXSTYLE, (ex & !strip_ex) as i32 as isize);
 
-            // Clear any stale region once without re-applying per resize so WGL flip swapchains stay intact.
-            windows_sys::Win32::Graphics::Gdi::SetWindowRgn(mc, std::ptr::null_mut(), 0);
+            let radius = host_bottom_corner_radius(host, session.maximized.load(Ordering::Acquire));
+            session.applied_rgn.store(u64::MAX, Ordering::Release);
+            apply_stage_rgn_raw(mc, session, sw, sh, radius, 0);
             set_corner_preference(mc, true);
             apply_screen_bounds(mc, sx, sy, sw, sh, true, Some(host), below_veil);
             if below_veil.is_none() && GetForegroundWindow() == host {
@@ -2903,32 +3222,66 @@ mod win32 {
         }
     }
 
+    unsafe fn restore_standalone_styles_blocking(mc: HWND) {
+        if mc.is_null() || IsWindow(mc) == 0 {
+            return;
+        }
+        let style = GetWindowLongPtrW(mc, GWL_STYLE) as u32;
+        let next_style = (style & !(WS_POPUP | WS_CHILD)) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+        SetWindowLongPtrW(mc, GWL_STYLE, next_style as i32 as isize);
+        let ex = GetWindowLongPtrW(mc, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(
+            mc,
+            GWL_EXSTYLE,
+            ((ex & !WS_EX_TOPMOST) | WS_EX_APPWINDOW) as i32 as isize,
+        );
+        SetWindowRgn(mc, std::ptr::null_mut(), 0);
+        set_corner_preference(mc, false);
+        SetWindowPos(
+            mc,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+        );
+    }
+
     pub fn detach_to_standalone(mc: HWND) {
-        // SAFETY: restores independent top-level window styles and removes `host` ownership.
+        // SAFETY: always clears `GWLP_HWNDPARENT` first (pure kernel pointer update, no synchronous
+        // cross-process message). When `mc` is hung (`IsHungAppWindow`), synchronous `GWL_STYLE` /
+        // `GWL_EXSTYLE` mutations would send cross-process `WM_STYLECHANGING` / `WM_STYLECHANGED`
+        // and freeze Clade's UI STA thread, so visibility is posted via `ShowWindowAsync` and full
+        // style restoration runs on a short-lived detached helper thread.
         unsafe {
             if mc.is_null() || IsWindow(mc) == 0 {
                 return;
             }
             SetWindowLongPtrW(mc, GWLP_HWNDPARENT, 0);
-            let style = GetWindowLongPtrW(mc, GWL_STYLE) as u32;
-            let next_style = (style & !(WS_POPUP | WS_CHILD)) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
-            SetWindowLongPtrW(mc, GWL_STYLE, next_style as i32 as isize);
-            let ex = GetWindowLongPtrW(mc, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(
-                mc,
-                GWL_EXSTYLE,
-                ((ex & !WS_EX_TOPMOST) | WS_EX_APPWINDOW) as i32 as isize,
-            );
-            set_corner_preference(mc, false);
-            SetWindowPos(
-                mc,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
-            );
+            if IsHungAppWindow(mc) != 0 {
+                let _ = ShowWindowAsync(mc, SW_SHOWNOACTIVATE);
+                let mc_id = mc as usize as u64;
+                let _ = std::thread::Builder::new()
+                    .name("clade-detach-hung".to_owned())
+                    .spawn(move || {
+                        let hwnd = mc_id as usize as HWND;
+                        restore_standalone_styles_blocking(hwnd);
+                    });
+                return;
+            }
+            restore_standalone_styles_blocking(mc);
+        }
+    }
+
+    pub fn restore_iconic_window(mc: HWND) {
+        // SAFETY: un-iconifies an auto-iconified F11 fullscreen game window asynchronously via
+        // `ShowWindowAsync(mc, SW_RESTORE)` and hands foreground focus to `mc`.
+        unsafe {
+            if !mc.is_null() && IsWindow(mc) != 0 {
+                let _ = ShowWindowAsync(mc, SW_RESTORE);
+                focus_window(mc);
+            }
         }
     }
 
@@ -2964,6 +3317,55 @@ mod win32 {
             (rect.right - rect.left).max(1),
             (rect.bottom - rect.top).max(1),
         ))
+    }
+
+    pub fn clamp_window_rect_to_nearest_work_area(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> (i32, i32, i32, i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let candidate = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        };
+        // SAFETY: `candidate` is initialized on the stack; `MONITOR_DEFAULTTONEAREST` picks the
+        // closest active monitor even if a secondary monitor was unplugged while expanded/attached.
+        unsafe {
+            let mon = MonitorFromRect(&candidate, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rcWork: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dwFlags: 0,
+            };
+            if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+                let work = (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right.saturating_sub(mi.rcWork.left),
+                    mi.rcWork.bottom.saturating_sub(mi.rcWork.top),
+                );
+                if work.2 > 0 && work.3 > 0 {
+                    return super::clamp_rect_to_work_area((x, y, w, h), work);
+                }
+            }
+        }
+        (x, y, w, h)
     }
 
     pub fn set_window_rect(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
@@ -3076,7 +3478,8 @@ mod win32 {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some((rx, ry, rw, rh)) = saved {
-                    set_window_rect(host, rx, ry, rw, rh);
+                    let (cx, cy, cw, ch) = clamp_window_rect_to_nearest_work_area(rx, ry, rw, rh);
+                    set_window_rect(host, cx, cy, cw, ch);
                 }
             }
         }
@@ -3519,6 +3922,7 @@ mod win32 {
         };
 
         set_corner_preference(hwnd, true);
+        let bottom_radius = host_bottom_corner_radius(host, false);
         let len = (sw as usize).saturating_mul(sh as usize);
         let buf = std::slice::from_raw_parts_mut(surface.bits, len);
         if initial_open {
@@ -3533,6 +3937,7 @@ mod win32 {
                 dark,
             );
         }
+        mask_bottom_corners_bgra(buf, sw, sh, bottom_radius);
         if !push_layered_bitmap(hwnd, sx, sy, sw, sh, surface.mem_dc) {
             tracing::warn!("UpdateLayeredWindow rejected initial embed transition frame");
             drop(surface);
@@ -3750,6 +4155,11 @@ mod win32 {
                                     frame,
                                     dark,
                                 );
+                                let r = host_bottom_corner_radius(
+                                    host,
+                                    session.maximized.load(Ordering::Acquire),
+                                );
+                                mask_bottom_corners_bgra(buf, surface.width, surface.height, r);
                             }
                             let _ = push_layered_bitmap(
                                 hwnd,
@@ -3925,6 +4335,12 @@ mod win32 {
                                     frame,
                                     snapshot.as_ref(),
                                     dark,
+                                );
+                                mask_bottom_corners_bgra(
+                                    buf,
+                                    surface.width,
+                                    surface.height,
+                                    host_bottom_corner_radius(host, false),
                                 );
                             }
                             let _ = push_layered_bitmap(
@@ -4504,5 +4920,93 @@ mod tests {
             (101, 144, 1280, 720),
             stage,
         ));
+    }
+
+    #[test]
+    fn bottom_rounded_bands_keep_top_corners_square_and_round_bottom_corners_symmetrically() {
+        assert_eq!(compute_bottom_corner_radius(96, true), 0);
+        assert_eq!(compute_bottom_corner_radius(96, false), 8);
+        assert_eq!(compute_bottom_corner_radius(120, false), 10);
+        assert_eq!(compute_bottom_corner_radius(144, false), 12);
+        assert_eq!(compute_bottom_corner_radius(192, false), 16);
+
+        assert_eq!(bottom_rounded_bands(1280, 676, 0), vec![(0, 0, 1280, 676)]);
+
+        for r in [8u32, 10, 12, 16] {
+            let w = 640;
+            let h = 400;
+            let bands = bottom_rounded_bands(w, h, r);
+            assert!(bands.len() >= 2, "must round bottom rows at r={r}");
+            // Top scanline starts at y=0 and spans the full [0, w) width (square top corners).
+            assert_eq!(bands[0].0, 0);
+            assert_eq!(bands[0].1, 0);
+            assert_eq!(bands[0].2, w);
+
+            // Bands partition [0, h) contiguously and symmetrically without gaps.
+            let mut cursor_y = 0;
+            for &(left, top, right, bottom) in &bands {
+                assert_eq!(top, cursor_y);
+                assert!(bottom > top);
+                assert!(left >= 0 && right <= w && left < right);
+                assert_eq!(left + right, w, "left/right insets must match at r={r}");
+                cursor_y = bottom;
+            }
+            assert_eq!(cursor_y, h);
+
+            // Bottom-most scanline clips both bottom-left (0, h-1) and bottom-right (w-1, h-1).
+            let last = *bands.last().unwrap();
+            assert!(last.0 > 0 && last.2 < w);
+
+            // Verify 45-degree transpose symmetry of bottom-left corner mask.
+            let ri = r as i32;
+            let is_in = |px: i32, py: i32| -> bool {
+                bands
+                    .iter()
+                    .any(|&(l, t, rr, b)| py >= t && py < b && px >= l && px < rr)
+            };
+            for u in 0..ri {
+                for v in 0..ri {
+                    assert_eq!(
+                        is_in(u, h - 1 - v),
+                        is_in(v, h - 1 - u),
+                        "corner must be transpose-symmetric at r={r}, u={u}, v={v}"
+                    );
+                }
+            }
+        }
+
+        // Veil corner mask clears bottom-left and bottom-right corners while keeping top corners opaque.
+        let mut veil = vec![0xFFFF_FFFFu32; 64 * 48];
+        mask_bottom_corners_bgra(&mut veil, 64, 48, 8);
+        assert_eq!(veil[0], 0xFFFF_FFFF);
+        assert_eq!(veil[63], 0xFFFF_FFFF);
+        assert_eq!(veil[47 * 64], 0);
+        assert_eq!(veil[47 * 64 + 63], 0);
+        assert_eq!(veil[47 * 64 + 32], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn clamp_rect_to_work_area_rescues_offscreen_and_oversized_saved_windows() {
+        let primary_work = (0, 0, 1920, 1040);
+        // Saved on an unplugged left monitor -> clamped flush inside primary work area.
+        assert_eq!(
+            clamp_rect_to_work_area((-1700, 120, 1280, 720), primary_work),
+            (0, 120, 1280, 720)
+        );
+        // Saved on an unplugged right/bottom monitor -> clamped to right/bottom edge of work area.
+        assert_eq!(
+            clamp_rect_to_work_area((2400, 900, 1280, 720), primary_work),
+            (640, 320, 1280, 720)
+        );
+        // Oversized saved window shrunk to fit laptop display work area.
+        assert_eq!(
+            clamp_rect_to_work_area((100, 100, 2560, 1440), (0, 0, 1366, 728)),
+            (0, 0, 1366, 728)
+        );
+        // Connected negative-origin secondary monitor preserves valid in-bounds placement.
+        assert_eq!(
+            clamp_rect_to_work_area((-1600, 80, 1280, 720), (-1920, 0, 1920, 1040)),
+            (-1600, 80, 1280, 720)
+        );
     }
 }

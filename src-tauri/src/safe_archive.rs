@@ -105,10 +105,14 @@ fn ensure_dir_no_links(dir: &Path, common_base: Option<&Path>) -> io::Result<()>
     fs::create_dir_all(dir)?;
     reject_links_between(base, dir)?;
     if is_link(dir).unwrap_or(false) {
-        return Err(io::Error::other(format!(
-            "refusing to follow link at {}",
-            dir.display()
-        )));
+        let shown = common_base
+            .and_then(|b| crate::portable::fsutil::strip_prefix_portable(dir, b))
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .or_else(|| dir.file_name().map(PathBuf::from));
+        return Err(io::Error::other(match shown {
+            Some(rel) => format!("refusing to follow link at {}", rel.display()),
+            None => "refusing to follow link".to_owned(),
+        }));
     }
     Ok(())
 }
@@ -791,9 +795,19 @@ mod tests {
 
         // `link.join("java")` already exists through the junction, and `common_base` is `None`.
         let target = link.join("java");
+        let err = ensure_dir_no_links(&target, None).unwrap_err();
         assert!(
-            ensure_dir_no_links(&target, None).is_err(),
-            "must reject ancestor junction even when dir already exists and common_base is None"
+            !err.to_string()
+                .contains(d.path().to_string_lossy().as_ref()),
+            "error must not leak raw absolute base path: {err}"
+        );
+
+        let direct_err = ensure_dir_no_links(&link, Some(&base)).unwrap_err();
+        assert!(
+            !direct_err
+                .to_string()
+                .contains(base.to_string_lossy().as_ref()),
+            "error must strip base prefix: {direct_err}"
         );
     }
 }

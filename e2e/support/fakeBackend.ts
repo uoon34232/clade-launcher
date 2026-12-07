@@ -175,15 +175,38 @@ function install(cfg: BackendConfig): void {
   // A real (solid-colour) 64x64 PNG, so the browser can decode it like a skin.
   const NEW_SKIN =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAZklEQVR42u3QQREAAAQAMFHFEFAvcjh7rMCiK+ezECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAu4HLPSxsmj7bLHgAAAAAElFTkSuQmCC";
+  // A real 64x32 pixel-art PNG cape sheet so Chromium decodes all six cuboid faces in E2E tests.
+  const SYNTHETIC_CAPE =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAAgElEQVR4nGPIMVT7TwvMMFQAyLEtNnpEYZDaazsnEoUH2l9EA1gALA6yxYtHA2A0AEZIAHx7sAIFj6gAeLG3ACseDYCRFABbi8xQ8IgLgBGfAkYDYCQHwGg7YDQARgNg5AbAiO0Oj4JRMApGwSgYBaNgFIyCUTAKRsEoGAUjDwAAiBXGljM9yyAAAAAASUVORK5CYII=";
   const lookOf = (id: unknown) => {
     const key = String(id);
     state.appearance[key] ??= { skinModel: null, capes: [] };
     return state.appearance[key];
   };
+  const hasCustomSkinFor = (
+    id: unknown,
+    l: { skinModel: string | null; hasCustomSkin?: boolean },
+  ) =>
+    typeof l.hasCustomSkin === "boolean"
+      ? l.hasCustomSkin
+      : Boolean(state.accounts.find((a) => a.id === id)?.skin);
   // The wire format of the real commands (src-tauri/src/appearance_cmd.rs): `skinVariant`, not the fixture's name.
-  const wire = (l: { skinModel: string | null; capes: unknown[] }) => ({
+  const wire = (
+    id: unknown,
+    l: {
+      skinModel: string | null;
+      hasCustomSkin?: boolean;
+      capes: { id: string; alias: string | null; active: boolean; texture?: string | null }[];
+    },
+  ) => ({
     skinVariant: l.skinModel,
-    capes: clone(l.capes),
+    hasCustomSkin: hasCustomSkinFor(id, l),
+    capes: clone(l.capes).map((c) => ({
+      id: c.id,
+      alias: c.alias,
+      active: c.active,
+      ...(c.texture === null ? {} : { texture: c.texture ?? SYNTHETIC_CAPE }),
+    })),
   });
   const knownAccount = (id: unknown) => state.accounts.some((a) => a.id === id);
   const effectiveActiveId = () =>
@@ -192,12 +215,7 @@ function install(cfg: BackendConfig): void {
       : (state.accounts[0]?.id ?? null);
 
   const profilesSnapshot = () => ({
-    profiles: clone(state.profiles).map((p) => ({
-      ...p,
-      memoryMb: p.memoryMb ?? null,
-      resolution: p.resolution ?? null,
-      jvmArgs: p.jvmArgs ?? [],
-    })),
+    profiles: clone(state.profiles),
     selected: state.selected,
     totalPlaytimeSeconds: state.profiles.reduce((s, p) => s + p.playtimeSeconds, 0),
     unreadable: clone(state.unreadable),
@@ -282,38 +300,6 @@ function install(cfg: BackendConfig): void {
   const hasNameConflict = (rawName: string, excludeId?: string): boolean => {
     const wanted = rawName.trim().toLowerCase();
     return state.profiles.some((p) => p.id !== excludeId && p.name.trim().toLowerCase() === wanted);
-  };
-  const hasUnreadableSlugConflict = (rawName: string): boolean => {
-    const trimmed = rawName.trim();
-    if (trimmed.length === 0) return false;
-    const s = slug(trimmed).toLowerCase();
-    return state.unreadable.some((u) => u.toLowerCase() === s);
-  };
-  const stripCopySuffix = (name: string): string => {
-    const trimmed = name.trim();
-    const open = trimmed.lastIndexOf(" (");
-    if (open !== -1 && trimmed.endsWith(")")) {
-      const digits = trimmed.slice(open + 2, -1);
-      if (/^\d+$/.test(digits) && Number(digits) >= 2) {
-        const stem = trimmed.slice(0, open).trimEnd();
-        if (stem.length > 0) return stem;
-      }
-    }
-    return trimmed;
-  };
-  const nextDuplicateName = (sourceName: string): string => {
-    const stem = stripCopySuffix(sourceName);
-    const stemChars = [...stem];
-    for (let n = 2; n <= 9999; n += 1) {
-      const suffix = ` (${n})`;
-      const maxStem = Math.max(0, 64 - [...suffix].length);
-      const head = stemChars.slice(0, maxStem).join("").trimEnd();
-      const candidate = head.length === 0 ? `Profile${suffix}` : `${head}${suffix}`;
-      if (!hasNameConflict(candidate) && !hasUnreadableSlugConflict(candidate)) {
-        return candidate;
-      }
-    }
-    return "Profile (copy)";
   };
   const idExists = (candidate: string): boolean => {
     const lower = candidate.toLowerCase();
@@ -467,119 +453,6 @@ function install(cfg: BackendConfig): void {
     return false;
   };
 
-  const FORBIDDEN_JVM_PREFIXES = [
-    "-javaagent",
-    "-agentlib",
-    "-agentpath",
-    "-xrun",
-    "-jar",
-    "-cp",
-    "-classpath",
-    "--class-path",
-    "-p",
-    "--module-path",
-    "--upgrade-module-path",
-    "--patch-module",
-    "-xbootclasspath",
-    "-xx:onerror",
-    "-xx:onoutofmemoryerror",
-    "-xx:errorfile",
-    "-xx:heapdumppath",
-    "-xx:logfile",
-    "-xx:sharedarchivefile",
-    "-xx:archiveclassesatexit",
-    "-xx:flags",
-    "-xx:maxheapsize",
-    "-xx:initialheapsize",
-    "-xx:startflightrecording",
-    "-xx:flightrecorderoptions",
-    "-xx:dumploadedclasslist",
-    "-xx:compilecommandfile",
-    "-xx:sharedarchiveconfigfile",
-    "-xx:perfdatasavefile",
-    "-xx:replaydatafile",
-    "-duser.home",
-    "-duser.dir",
-    "-djava.io.tmpdir",
-    "-djava.library.path",
-    "-djava.class.path",
-    "-djdk.module.path",
-    "-dlog4j.configurationfile",
-    "-dlog4j2.formatmsgnolookups",
-    "-xmx",
-    "-xms",
-    "-xx:maxram",
-    "-xx:initialram",
-  ];
-  const FORBIDDEN_XX_OPTS = new Set([
-    "onerror",
-    "onoutofmemoryerror",
-    "errorfile",
-    "heapdumppath",
-    "logfile",
-    "sharedarchivefile",
-    "archiveclassesatexit",
-    "flags",
-    "maxheapsize",
-    "initialheapsize",
-    "startflightrecording",
-    "flightrecorderoptions",
-    "dumploadedclasslist",
-    "compilecommandfile",
-    "sharedarchiveconfigfile",
-    "perfdatasavefile",
-    "replaydatafile",
-  ]);
-  const isAllowedJvmArg = (a: string): boolean => {
-    const xxRest = a.startsWith("-XX:+")
-      ? a.slice(5)
-      : a.startsWith("-XX:-")
-        ? a.slice(5)
-        : a.startsWith("-XX:")
-          ? a.slice(4)
-          : null;
-    if (xxRest !== null) {
-      const eq = xxRest.indexOf("=");
-      const opt = eq === -1 ? xxRest : xxRest.slice(0, eq);
-      const val = eq === -1 ? null : xxRest.slice(eq + 1);
-      if (!opt || !/^[A-Za-z0-9_]+$/.test(opt) || val === "") return false;
-      const optLower = opt.toLowerCase();
-      return (
-        !FORBIDDEN_XX_OPTS.has(optLower) &&
-        !optLower.startsWith("maxram") &&
-        !optLower.startsWith("initialram")
-      );
-    }
-    if (a.startsWith("-Xss") || a.startsWith("-Xmn")) {
-      const rest = a.slice(4);
-      return rest.length > 0 && /^[A-Za-z0-9]+$/.test(rest);
-    }
-    if (a.startsWith("-D")) {
-      const rest = a.slice(2);
-      const eq = rest.indexOf("=");
-      const key = eq === -1 ? rest : rest.slice(0, eq);
-      return key.length > 0 && /^[A-Za-z0-9._-]+$/.test(key);
-    }
-    if (a === "-ea" || a === "-da" || a === "-esa" || a === "-dsa") return true;
-    for (const pfx of ["--add-opens=", "--add-exports=", "--enable-native-access="]) {
-      if (a.startsWith(pfx)) return a.length > pfx.length;
-    }
-    return false;
-  };
-  const validJvmArgs = (raw: unknown): raw is string[] => {
-    if (!Array.isArray(raw) || raw.length > 64) return false;
-    for (const item of raw) {
-      if (typeof item !== "string" || item.length === 0 || item.length > 512) return false;
-      // eslint-disable-next-line no-control-regex
-      if (/[\u0000-\u001f\u007f\s]/.test(item) || !item.startsWith("-")) return false;
-      const lower = item.toLowerCase();
-      if (FORBIDDEN_JVM_PREFIXES.some((p) => lower.startsWith(p)) || !isAllowedJvmArg(item)) {
-        return false;
-      }
-    }
-    return true;
-  };
-
   const handle = (cmd: string, args: Record<string, unknown>): unknown => {
     const callKey = `${cmd}:${JSON.stringify(args)}`;
     const replayFailure = sameTickFailure.get(callKey);
@@ -654,15 +527,6 @@ function install(cfg: BackendConfig): void {
         }
         return null;
       }
-      case "set_ui_mode": {
-        const mode = args.mode;
-        if (mode !== "simple" && mode !== "advanced") {
-          return fail("unsupported_value", "that setting value is not supported");
-        }
-        state.ui.uiMode = mode;
-        announce();
-        return null;
-      }
       case "set_theme": {
         const mode = args.mode;
         if (mode !== "system" && mode !== "light" && mode !== "dark") {
@@ -708,7 +572,6 @@ function install(cfg: BackendConfig): void {
         state.ui.soundEnabled = true;
         state.ui.soundVolume = 0.5;
         state.ui.language = null;
-        state.ui.uiMode = "simple";
         state.ui.theme = "system";
         state.ui.reducedMotion = "system";
         state.ui.transparency = "system";
@@ -886,9 +749,6 @@ function install(cfg: BackendConfig): void {
           loaderVersion: item.loaderVersion,
           ready: item.ready,
           playtimeSeconds: item.playtimeSeconds,
-          memoryMb: item.memoryMb ?? null,
-          resolution: item.resolution ?? null,
-          jvmArgs: item.jvmArgs ?? [],
         });
         state.selected = targetId;
         return profilesSnapshot();
@@ -906,57 +766,6 @@ function install(cfg: BackendConfig): void {
             params: { name: trimmed },
           });
         checked.profile.name = trimmed;
-        return profilesSnapshot();
-      }
-      case "set_profile_memory": {
-        const id = args.id as string;
-        const checked = ensureEditableProfile(id);
-        if ("error" in checked) return checked.error;
-        const mb = args.mb;
-        const { min, max } = state.ui.memory;
-        if (mb !== null && (typeof mb !== "number" || !Number.isFinite(mb) || mb < min || mb > max))
-          return fail("invalid_memory", "Memory is outside the safe range.", {
-            params: { min, max },
-          });
-        checked.profile.memoryMb = mb === null ? null : Math.round(mb);
-        return profilesSnapshot();
-      }
-      case "set_profile_resolution": {
-        const id = args.id as string;
-        const checked = ensureEditableProfile(id);
-        if ("error" in checked) return checked.error;
-        const res = args.resolution as { width?: unknown; height?: unknown } | null | undefined;
-        if (res !== null && res !== undefined) {
-          const w = res.width;
-          const h = res.height;
-          if (
-            typeof w !== "number" ||
-            typeof h !== "number" ||
-            !Number.isInteger(w) ||
-            !Number.isInteger(h) ||
-            w < 320 ||
-            w > 7680 ||
-            h < 240 ||
-            h > 4320
-          ) {
-            return fail("invalid_resolution", "Invalid window resolution.", {
-              params: { minWidth: 320, maxWidth: 7680, minHeight: 240, maxHeight: 4320 },
-            });
-          }
-          checked.profile.resolution = { width: w, height: h };
-        } else {
-          checked.profile.resolution = null;
-        }
-        return profilesSnapshot();
-      }
-      case "set_profile_jvm_args": {
-        const id = args.id as string;
-        const checked = ensureEditableProfile(id);
-        if ("error" in checked) return checked.error;
-        if (!validJvmArgs(args.args)) {
-          return fail("invalid_jvm_args", "Invalid JVM argument.");
-        }
-        checked.profile.jvmArgs = clone(args.args);
         return profilesSnapshot();
       }
       case "set_profile_version": {
@@ -990,22 +799,6 @@ function install(cfg: BackendConfig): void {
           target.loaderVersion = nextVersion;
           target.ready = false;
         }
-        return profilesSnapshot();
-      }
-      case "duplicate_profile": {
-        const id = args.id as string;
-        const checked = ensureEditableProfile(id);
-        if ("error" in checked) return checked.error;
-        const source = checked.profile;
-        const copyName = nextDuplicateName(source.name);
-        const newId = allocateId(slug(copyName));
-        state.profiles.push({
-          ...clone(source),
-          id: newId,
-          name: copyName,
-          playtimeSeconds: 0,
-        });
-        state.selected = newId;
         return profilesSnapshot();
       }
       case "open_profile_folder": {
@@ -1067,9 +860,6 @@ function install(cfg: BackendConfig): void {
           loaderVersion: ver.loaderVersion,
           ready: false,
           playtimeSeconds: 0,
-          memoryMb: null,
-          resolution: null,
-          jvmArgs: [],
         });
         state.selected = id;
         return profilesSnapshot();
@@ -1186,7 +976,7 @@ function install(cfg: BackendConfig): void {
         return accountsSnapshot();
       case "account_appearance":
         if (!knownAccount(args.id)) return fail("unknown_account", "No such account.");
-        return wire(lookOf(args.id));
+        return wire(args.id, lookOf(args.id));
       case "set_account_skin": {
         if (!knownAccount(args.id)) return fail("unknown_account", "No such account.");
         const png = args.png as number[];
@@ -1205,19 +995,27 @@ function install(cfg: BackendConfig): void {
           png.length > 256 * 1024
         )
           return fail("invalid_skin", "Not a skin.");
-        lookOf(args.id).skinModel = args.variant as "classic" | "slim";
+        const look = lookOf(args.id);
+        look.skinModel = args.variant as "classic" | "slim";
+        look.hasCustomSkin = true;
         const account = state.accounts.find((a) => a.id === args.id);
         if (account) account.skin = NEW_SKIN;
         emit("accounts-changed", null);
-        return wire(lookOf(args.id));
+        return wire(args.id, look);
       }
-      case "reset_account_skin": {
+      case "set_account_skin_variant": {
         if (!knownAccount(args.id)) return fail("unknown_account", "No such account.");
-        lookOf(args.id).skinModel = null;
-        const account = state.accounts.find((a) => a.id === args.id);
-        if (account) account.skin = null;
+        if (args.variant !== "classic" && args.variant !== "slim") {
+          return fail("invalid_skin", "Invalid skin variant.");
+        }
+        const look = lookOf(args.id);
+        if (!hasCustomSkinFor(args.id, look)) {
+          return fail("invalid_skin", "No custom skin.");
+        }
+        look.skinModel = args.variant;
+        look.hasCustomSkin = true;
         emit("accounts-changed", null);
-        return wire(lookOf(args.id));
+        return wire(args.id, look);
       }
       case "set_account_cape": {
         if (!knownAccount(args.id)) return fail("unknown_account", "No such account.");
@@ -1226,7 +1024,7 @@ function install(cfg: BackendConfig): void {
           return fail("cape_not_owned", "Not owned.");
         for (const c of look.capes) c.active = c.id === args.capeId;
         emit("accounts-changed", null);
-        return wire(look);
+        return wire(args.id, look);
       }
       case "vault_status":
         return clone(state.vault);
@@ -1275,6 +1073,28 @@ function install(cfg: BackendConfig): void {
           return fail("in_progress", "A sign-in is already in progress.");
         }
         const accountId = typeof args.accountId === "string" ? args.accountId : null;
+        return new Promise((resolve, reject) => {
+          pendingSignIn = { accountId, resolve, reject };
+        });
+      }
+      case "begin_device_sign_in": {
+        if (!state.vault.exists || !state.vault.unlocked) {
+          return fail("vault_locked", "Unlock your accounts first.");
+        }
+        if (pendingSignIn) {
+          return fail("in_progress", "A sign-in is already in progress.");
+        }
+        const accountId = typeof args.accountId === "string" ? args.accountId : null;
+        window.queueMicrotask(() => {
+          if (!pendingSignIn) return;
+          emit("device-sign-in-code", {
+            userCode: "CLDE2026",
+            verificationUri: "https://www.microsoft.com/link",
+            qrUri: "https://www.microsoft.com/link",
+            expiresIn: 900,
+          });
+          emit("sign-in-progress", "waiting");
+        });
         return new Promise((resolve, reject) => {
           pendingSignIn = { accountId, resolve, reject };
         });

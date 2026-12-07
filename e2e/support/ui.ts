@@ -27,6 +27,18 @@ export const settingsButton = (page: Page) =>
   dock(page).getByRole("button", { name: /^(Settings|Настройки)$/ });
 export const headline = (page: Page) => page.getByRole("heading", { level: 1 });
 
+/** The open Settings dialog, whichever language it is shown in. */
+export const settingsDialog = (page: Page) =>
+  page.getByRole("dialog", { name: /^(Settings|Настройки)$/ });
+
+/** Opens Settings from the dock and waits for the dialog. */
+export async function openSettings(page: Page): Promise<Locator> {
+  await settingsButton(page).click();
+  const dialog = settingsDialog(page);
+  await dialog.waitFor();
+  return dialog;
+}
+
 /** Resolves once the headline has finished its fade (no animation left on it). */
 export async function headlineSettled(page: Page): Promise<void> {
   await page.waitForFunction(

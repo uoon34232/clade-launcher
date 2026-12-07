@@ -10,7 +10,7 @@ import { chooseLanguage } from "@/lib/i18n/language";
 import { BackendError } from "@/lib/ipc";
 import type { LaunchApi } from "@/lib/launch/api";
 import type { ProfileSummary, ProfilesApi, ProfilesSnapshot } from "@/lib/profiles/api";
-import { loadUiSettings, resetUiSettings, saveUiMode } from "@/lib/settings/uiSettings";
+import { loadUiSettings, resetUiSettings } from "@/lib/settings/uiSettings";
 import { appearanceStubs, recoveryStubs } from "@/test/testAccounts";
 
 const invoke = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
@@ -82,19 +82,7 @@ function apis(snapshot: ProfilesSnapshot, accounts: AccountsSnapshot = ACCOUNTS)
       Promise.reject(new BackendError("dup", "duplicate_name", { params: { name: "Survival" } })),
     ),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -118,8 +106,12 @@ function apis(snapshot: ProfilesSnapshot, accounts: AccountsSnapshot = ACCOUNTS)
     createVault: vi.fn<AccountsApi["createVault"]>(() => Promise.resolve()),
     unlockVault: vi.fn<AccountsApi["unlockVault"]>(() => Promise.resolve()),
     signIn: vi.fn<AccountsApi["signIn"]>(() => new Promise(() => undefined)),
+    deviceSignIn: vi.fn<AccountsApi["deviceSignIn"]>(() => new Promise(() => undefined)),
     cancelSignIn: vi.fn<AccountsApi["cancelSignIn"]>(() => Promise.resolve()),
     onSignInProgress: vi.fn<AccountsApi["onSignInProgress"]>(() =>
+      Promise.resolve(() => undefined),
+    ),
+    onDeviceSignInCode: vi.fn<AccountsApi["onDeviceSignInCode"]>(() =>
       Promise.resolve(() => undefined),
     ),
   };
@@ -254,7 +246,6 @@ describe("the home screen in Russian", () => {
 
   it("opens the account menu, the profile menu and Create profile in Russian", async () => {
     setLocale("ru");
-    await saveUiMode("advanced");
     await renderHome();
     fireEvent.click(within(dock()).getByRole("button", { name: /Аккаунт: Alex/ }));
     expect(await screen.findByRole("menuitem", { name: "+ Добавить аккаунт" })).toBeTruthy();
@@ -264,27 +255,24 @@ describe("the home screen in Russian", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
     fireEvent.click(within(dock()).getByRole("button", { name: /Профиль: Survival/ }));
+    expect(await screen.findByRole("menuitem", { name: "Настроить: Survival" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("menuitem", { name: "+ Создать профиль" }));
     await waitFor(() => expect(screen.getByRole("dialog")).toBeTruthy());
     const d = within(dialog());
     expect(await d.findByText("Новый профиль")).toBeTruthy();
     expect(d.getByLabelText("Название")).toBeTruthy();
-    expect(d.getByRole("radio", { name: "Релизы" })).toBeTruthy();
-    expect(d.getByRole("radio", { name: "Ванильный" })).toBeTruthy();
-    expect(d.getByRole("radio", { name: "С модами" })).toBeTruthy();
-    expect(d.getByRole("button", { name: "Создать профиль" })).toBeTruthy();
-    expect(await d.findByText(/Нет сети: используется список версий от/)).toBeTruthy();
+    expect(d.getByRole("radio", { name: "Чистая" })).toBeTruthy();
+    expect(d.getByRole("radio", { name: "Fabric" })).toBeTruthy();
+    expect(d.getByRole("button", { name: "Создать" })).toBeTruthy();
     // validation and backend errors come back in Russian too
     fireEvent.change(d.getByLabelText("Название"), { target: { value: "Survival" } });
     fireEvent.blur(d.getByLabelText("Название"));
     expect(await d.findByText("Профиль с таким названием уже есть.")).toBeTruthy();
     fireEvent.change(d.getByLabelText("Название"), { target: { value: "Другой" } });
     await waitFor(() =>
-      expect(d.getByRole<HTMLButtonElement>("button", { name: "Создать профиль" }).disabled).toBe(
-        false,
-      ),
+      expect(d.getByRole<HTMLButtonElement>("button", { name: "Создать" }).disabled).toBe(false),
     );
-    fireEvent.click(d.getByRole("button", { name: "Создать профиль" }));
+    fireEvent.click(d.getByRole("button", { name: "Создать" }));
     expect(await d.findByText("Профиль «Survival» уже существует.")).toBeTruthy();
   });
 });
@@ -313,11 +301,8 @@ describe("switching the language live", () => {
     // the same modal is still open, now in Russian, and the control still has focus
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(within(dialog()).getByText("Настройки")).toBeTruthy();
-    expect(within(dialog()).getByRole("radiogroup", { name: "Режим" })).toBeTruthy();
-    expect(within(dialog()).getByRole("radio", { name: "Простой" })).toBeTruthy();
-    expect(within(dialog()).getByRole("radio", { name: "Расширенный" })).toBeTruthy();
-    expect(within(dialog()).getByText("Звуковые эффекты")).toBeTruthy();
-    expect(within(dialog()).getByText("Громкость")).toBeTruthy();
+    expect(within(dialog()).getByText("Звуки")).toBeTruthy();
+    expect(within(dialog()).getByText("Память")).toBeTruthy();
     expect(within(dialog()).getByRole("radiogroup", { name: "Язык" })).toBeTruthy();
     expect(document.activeElement).toBe(within(dialog()).getByRole("radio", { name: "Русский" }));
     expect(radios().map((r) => r.textContent)).toEqual(["English", "Русский"]); // endonyms never change

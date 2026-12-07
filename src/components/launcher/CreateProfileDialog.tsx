@@ -8,15 +8,12 @@ import {
 } from "@/components/ui/select";
 import {
   defaultVersion,
-  FILTER_KEYS,
   filterVersions,
   MAX_NAME_CHARS,
   releaseDay,
-  staleNote,
   validateName,
-  type VersionFilter,
 } from "@/features/launcher/profileUi";
-import { useT, type MessageKey } from "@/lib/i18n";
+import { useT } from "@/lib/i18n";
 import { describeError } from "@/lib/i18n/errors";
 import {
   LOADER_NAMES,
@@ -29,11 +26,10 @@ import {
   type ProfilesSnapshot,
   type VersionCatalog,
 } from "@/lib/profiles/api";
-import { useUiSettings } from "@/lib/settings/useUiSettings";
 import { playSound } from "@/lib/sound/soundService";
 import { cn } from "@/lib/utils";
-import { Modal, ModalFooter, ModalHeader } from "./Modal";
-import { BUTTON_PRIMARY, BUTTON_QUIET, FIELD, LABEL } from "./modalStyles";
+import { Modal, ModalHeader } from "./Modal";
+import { BUTTON_PRIMARY, BUTTON_SMALL_QUIET, FIELD, FIELD_COMPACT } from "./modalStyles";
 import { Segmented } from "./Segmented";
 
 interface Props {
@@ -46,19 +42,14 @@ interface Props {
   api?: ProfilesApi;
 }
 
+type BuildChoice = "vanilla" | LoaderKind;
+
 type CatalogState =
   | { status: "loading" }
   | { status: "error"; message: string }
   | { status: "ready"; data: VersionCatalog };
 
-const CHANNEL_NOTE: Record<string, MessageKey> = {
-  recommended: "create.channel.recommended",
-  stable: "create.channel.stable",
-  latest: "create.channel.latest",
-  prerelease: "create.channel.prerelease",
-};
-
-/** The dialog shell. The form inside is mounted only while open, so every opening starts fresh. */
+/** Minimalist profile creation sheet: Name, Version, one loader bar, and Create. */
 export function CreateProfileDialog({
   open,
   onOpenChange,
@@ -80,6 +71,8 @@ export function CreateProfileDialog({
     <Modal
       open={open}
       onOpenChange={onOpenChange}
+      size="sm"
+      className="!px-6 !py-5 sm:max-w-[26rem]"
       initialFocus={nameRef}
       locked={submitting}
       closeOnBackdrop={false}
@@ -127,13 +120,12 @@ function ProfileForm({
   onCreated,
 }: FormProps) {
   const t = useT();
-  const ui = useUiSettings();
-  const isAdvanced = ui.uiMode === "advanced";
   const activeRef = useRef(open);
   const submitTokenRef = useRef(0);
   const inFlightSubmitRef = useRef(false);
   const mcTriggerRef = useRef<HTMLButtonElement>(null);
   const pendingCatalogFocusRef = useRef(false);
+
   useLayoutEffect(() => {
     activeRef.current = open;
     if (!open) {
@@ -146,9 +138,9 @@ function ProfileForm({
       submitTokenRef.current += 1;
     };
   }, [open]);
+
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
-  const [filter, setFilter] = useState<VersionFilter>("releases");
   const [reload, setReload] = useState(0);
   const [loaderReload, setLoaderReload] = useState(0);
   const [catalogResult, setCatalogResult] = useState<{
@@ -156,16 +148,15 @@ function ProfileForm({
     state: Exclude<CatalogState, { status: "loading" }>;
   } | null>(null);
   const [mc, setMc] = useState<string | null>(null);
-  const [type, setType] = useState<"vanilla" | "modded">("vanilla");
-  const [loader, setLoader] = useState<LoaderKind | null>(null);
-  const [loaderVersion, setLoaderVersion] = useState<string | null>(null); // null = the recommended one
+  const [includeSnapshots, setIncludeSnapshots] = useState(false);
+  const [build, setBuild] = useState<BuildChoice>("vanilla");
+  const [customLoaderVersion, setCustomLoaderVersion] = useState<string | null>(null);
   const [loaderResult, setLoaderResult] = useState<{
     mc: string;
     options: LoaderOption[] | null;
   } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // "Loading" is derived: a result only counts if it belongs to the current request.
   const catalog = useMemo<CatalogState>(
     () => (catalogResult?.key === reload ? catalogResult.state : { status: "loading" }),
     [catalogResult, reload],
@@ -180,7 +171,6 @@ function ProfileForm({
     else nameRef.current?.focus();
   }, [catalog.status, nameRef]);
 
-  // The official Minecraft version list (from the backend: live, or the saved copy when offline).
   useEffect(() => {
     let cancelled = false;
     api.versionCatalog().then(
@@ -190,14 +180,12 @@ function ProfileForm({
         setMc(defaultVersion(data, filterVersions(data.entries, "releases"), "releases"));
       },
       (e: unknown) => {
-        if (!cancelled)
+        if (!cancelled) {
           setCatalogResult({
             key: reload,
-            state: {
-              status: "error",
-              message: describeError("catalog", e),
-            },
+            state: { status: "error", message: describeError("catalog", e) },
           });
+        }
       },
     );
     return () => {
@@ -205,33 +193,26 @@ function ProfileForm({
     };
   }, [reload, api]);
 
-  const activeFilter: VersionFilter = isAdvanced ? filter : "releases";
-  const entries = useMemo(
-    () => (catalog.status === "ready" ? catalog.data.entries : []),
-    [catalog],
+  const filterMode = includeSnapshots ? "all" : "releases";
+  const shown = useMemo(
+    () => (catalog.status === "ready" ? filterVersions(catalog.data.entries, filterMode) : []),
+    [catalog, filterMode],
   );
-  const shown = useMemo(() => filterVersions(entries, activeFilter), [entries, activeFilter]);
   const selectedMc =
     catalog.status === "ready"
       ? mc && shown.some((e) => e.id === mc)
         ? mc
-        : defaultVersion(catalog.data, shown, activeFilter)
+        : defaultVersion(catalog.data, shown, filterMode)
       : mc;
 
-  // Compatible loaders for the chosen Minecraft version, only while the profile is Modded.
+  const isModded = build !== "vanilla";
+
   useEffect(() => {
-    if (type !== "modded" || !selectedMc) return;
+    if (!isModded || !selectedMc) return;
     let cancelled = false;
     api.loaderOptions(selectedMc).then(
       (options) => {
-        if (cancelled) return;
-        setLoaderResult({ mc: selectedMc, options });
-        setLoader((prev) => {
-          const ok = (k: LoaderKind | null) =>
-            k !== null && options.some((o) => o.loader === k && o.status === "ok");
-          return ok(prev) ? prev : (LOADER_ORDER.find((k) => ok(k)) ?? null);
-        });
-        setLoaderVersion(null);
+        if (!cancelled) setLoaderResult({ mc: selectedMc, options });
       },
       () => {
         if (!cancelled) setLoaderResult({ mc: selectedMc, options: null });
@@ -240,35 +221,30 @@ function ProfileForm({
     return () => {
       cancelled = true;
     };
-  }, [type, selectedMc, loaderReload, api]);
+  }, [isModded, selectedMc, loaderReload, api]);
 
-  const loaderForMc = loaderResult?.mc === selectedMc ? loaderResult : null; // a result for another version does not count
+  const loaderForMc = loaderResult?.mc === selectedMc ? loaderResult : null;
   const options = loaderForMc?.options ?? [];
-  const loaderFailed = loaderForMc !== null && loaderForMc.options === null;
-  const loadingLoaders = type === "modded" && !!selectedMc && loaderForMc === null;
-  const current = loader ? options.find((o) => o.loader === loader) : undefined;
-  const chosenLoaderVersion = current
-    ? isAdvanced && loaderVersion && current.versions.some((v) => v.version === loaderVersion)
-      ? loaderVersion
-      : current.recommended
-    : null;
+  const loaderFailed = isModded && loaderForMc !== null && loaderForMc.options === null;
+  const loadingLoaders = isModded && !!selectedMc && loaderForMc === null;
+  const currentLoader = isModded ? options.find((o) => o.loader === build) : undefined;
+  const defaultLoaderVersion =
+    currentLoader?.recommended ?? currentLoader?.versions[0]?.version ?? null;
+  const chosenLoaderVersion =
+    customLoaderVersion !== null &&
+    currentLoader?.versions.some((v) => v.version === customLoaderVersion)
+      ? customLoaderVersion
+      : defaultLoaderVersion;
 
   const nameError = validateName(name, existingNames);
   const showNameError = nameTouched && nameError;
+
   const canSubmit =
     !submitting &&
     !nameError &&
     catalog.status === "ready" &&
     !!selectedMc &&
-    (type === "vanilla" ||
-      (!loadingLoaders && !!loader && !!chosenLoaderVersion && current?.status === "ok"));
-
-  const changeFilter = (f: VersionFilter) => {
-    setFilter(f);
-    if (catalog.status !== "ready") return;
-    const next = filterVersions(catalog.data.entries, f);
-    if (!mc || !next.some((e) => e.id === mc)) setMc(defaultVersion(catalog.data, next, f));
-  };
+    (!isModded || (!loadingLoaders && currentLoader?.status === "ok" && !!chosenLoaderVersion));
 
   const submit = (e: { preventDefault: () => void }) => {
     e.preventDefault();
@@ -279,11 +255,11 @@ function ProfileForm({
       name: name.trim(),
       minecraft: selectedMc,
       profile:
-        type === "vanilla"
+        build === "vanilla"
           ? { type: "vanilla" }
           : {
               type: "modded",
-              loader: loader as LoaderKind,
+              loader: build,
               loader_version: { mode: "pinned", version: chosenLoaderVersion as string },
             },
     };
@@ -307,31 +283,35 @@ function ProfileForm({
     );
   };
 
-  const loaderHints = options
-    .filter((o) => o.status !== "ok")
-    .map((o) =>
-      o.status === "none"
-        ? selectedMc
-          ? t("create.loaderNone", { loader: LOADER_NAMES[o.loader], minecraft: selectedMc })
-          : t("create.loaderNoneAny", { loader: LOADER_NAMES[o.loader] })
-        : t("create.loaderUnchecked", { loader: LOADER_NAMES[o.loader] }),
-    );
+  const loaderIssue =
+    isModded && !loadingLoaders
+      ? loaderFailed
+        ? t("create.loaderCheckFailed")
+        : currentLoader && currentLoader.status !== "ok"
+          ? currentLoader.status === "none"
+            ? selectedMc
+              ? t("create.loaderNone", { loader: LOADER_NAMES[build], minecraft: selectedMc })
+              : t("create.loaderNoneAny", { loader: LOADER_NAMES[build] })
+            : t("create.loaderUnchecked", { loader: LOADER_NAMES[build] })
+          : null
+      : null;
 
   return (
-    <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
-      <ModalHeader title={t("create.title")} description={t("create.description")} />
+    <form onSubmit={submit} className="flex flex-col gap-3.5" noValidate>
+      <ModalHeader title={t("create.title")} className="mb-0.5" />
 
       {/* Name */}
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor="profile-name" className={LABEL}>
-          {t("create.name")}
-        </label>
+      <div className="flex flex-col gap-1">
         <input
           ref={nameRef}
           id="profile-name"
+          aria-label={t("create.name")}
           disabled={submitting}
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            setSubmitError(null);
+          }}
           onBlur={() => setNameTouched(true)}
           autoComplete="off"
           spellCheck={false}
@@ -339,79 +319,90 @@ function ProfileForm({
           placeholder={t("create.namePlaceholder")}
           aria-invalid={showNameError ? true : undefined}
           aria-describedby={showNameError ? "profile-name-error" : undefined}
-          className={FIELD}
+          className={cn(FIELD, "h-10")}
         />
-        <p
-          id="profile-name-error"
-          role={showNameError ? "alert" : undefined}
-          className={`text-clay-deep min-h-4 text-[0.8125rem] leading-4 transition-opacity duration-200 ${showNameError ? "opacity-100" : "opacity-0"}`}
-        >
-          {showNameError ? t(nameError, { max: MAX_NAME_CHARS }) : ""}
-        </p>
+        {showNameError && (
+          <p id="profile-name-error" role="alert" className="text-clay-deep text-[0.8125rem]">
+            {t(nameError, { max: MAX_NAME_CHARS })}
+          </p>
+        )}
       </div>
 
-      {/* Minecraft version */}
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-          <span id="mc-version-label" className={LABEL}>
-            {t("create.mcVersion")}
-          </span>
-          {isAdvanced && (
-            <Segmented
-              variant="plain"
-              disabled={submitting}
-              label={t("create.filterLabel")}
-              value={filter}
-              onChange={(f) => {
+      {/* Version */}
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span id="mc-version-label" className="text-graphite shrink-0 text-[0.875rem]">
+              {t("create.versionShort")}
+            </span>
+            <button
+              type="button"
+              disabled={submitting || catalog.status !== "ready"}
+              aria-pressed={includeSnapshots}
+              onClick={() => {
                 playSound("click");
-                changeFilter(f);
+                setIncludeSnapshots((prev) => !prev);
+                setCustomLoaderVersion(null);
+                setSubmitError(null);
               }}
-              options={(Object.keys(FILTER_KEYS) as VersionFilter[]).map((f) => ({
-                value: f,
-                label: t(FILTER_KEYS[f]),
-              }))}
-            />
+              className={cn(
+                "dock-item focus-visible:ring-ring focus-visible:ring-offset-card min-h-7 shrink-0 cursor-default rounded-lg border px-2 py-0.5 text-[0.75rem] font-medium outline-hidden transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50",
+                includeSnapshots
+                  ? "border-clay/35 bg-clay/[0.12] text-clay-deep dark:border-clay-soft/40 dark:bg-clay-soft/15 dark:text-cream forced-colors:border-[Highlight] forced-colors:bg-[Highlight] forced-colors:text-[HighlightText]"
+                  : "border-sand-border bg-sand/70 text-ink-muted hover:bg-sand hover:text-graphite",
+              )}
+            >
+              {t("create.showSnapshots")}
+            </button>
+          </div>
+          {catalog.status === "ready" ? (
+            <Select
+              value={selectedMc}
+              disabled={submitting || shown.length === 0}
+              onValueChange={(v) => {
+                if (typeof v === "string") {
+                  playSound("select");
+                  setMc(v);
+                  setCustomLoaderVersion(null);
+                  setSubmitError(null);
+                }
+              }}
+              items={shown.map((e) => ({ value: e.id, label: e.id }))}
+            >
+              <SelectTrigger
+                ref={mcTriggerRef}
+                aria-labelledby="mc-version-label"
+                className={cn(FIELD_COMPACT, "w-[12.5rem] justify-between pr-2.5 pl-3 font-medium")}
+              >
+                <SelectValue placeholder={t("create.choose")} />
+              </SelectTrigger>
+              <SelectContent
+                align="end"
+                alignItemWithTrigger={false}
+                sideOffset={6}
+                className="max-h-[min(16rem,var(--available-height))] rounded-xl p-1"
+              >
+                {shown.map((e) => (
+                  <SelectItem key={e.id} value={e.id} className="rounded-lg py-1.5 pl-2.5">
+                    <span data-version-id="" className="shrink-0 font-medium">
+                      {e.id}
+                    </span>
+                    <span className="text-cream/70 ml-auto shrink-0 pl-3 text-[0.75rem] tabular-nums">
+                      {releaseDay(e.releaseTime)}
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : (
+            <div
+              className={cn(FIELD_COMPACT, "text-ink-muted flex w-[12.5rem] items-center px-3")}
+              aria-live="polite"
+            >
+              {catalog.status === "loading" ? t("create.loading") : t("create.unavailable")}
+            </div>
           )}
         </div>
-        {catalog.status === "ready" ? (
-          <Select
-            value={selectedMc}
-            disabled={submitting || shown.length === 0}
-            onValueChange={(v) => {
-              if (typeof v === "string") {
-                playSound("select");
-                setMc(v);
-              }
-            }}
-            items={shown.map((e) => ({ value: e.id, label: e.id }))}
-          >
-            <SelectTrigger
-              ref={mcTriggerRef}
-              aria-labelledby="mc-version-label"
-              className={cn(FIELD, "min-w-0 justify-between py-0 pr-3")}
-            >
-              <SelectValue placeholder={t("create.choose")} />
-            </SelectTrigger>
-            <SelectContent
-              alignItemWithTrigger={false}
-              sideOffset={6}
-              className="max-h-[min(18rem,var(--available-height))] rounded-xl p-1"
-            >
-              {shown.map((e) => (
-                <SelectItem key={e.id} value={e.id} className="rounded-lg py-1.5">
-                  <span className="flex-1">{e.id}</span>
-                  <span className="text-cream/75 pr-4 text-[0.75rem] tabular-nums">
-                    {releaseDay(e.releaseTime)}
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <div className={cn(FIELD, "text-ink-muted flex items-center")} aria-live="polite">
-            {catalog.status === "loading" ? t("create.loading") : t("create.unavailable")}
-          </div>
-        )}
         {catalog.status === "error" && (
           <p role="alert" className="text-clay-deep text-[0.8125rem]">
             {catalog.message}{" "}
@@ -428,164 +419,128 @@ function ProfileForm({
             </button>
           </p>
         )}
-        {catalog.status === "ready" && catalog.data.stale && (
-          <p className="text-ink-muted text-[0.8125rem]">{staleNote(catalog.data.fetchedAt)}</p>
-        )}
-        {catalog.status === "ready" && shown.length === 0 && (
-          <p className="text-ink-muted text-[0.8125rem]">{t("create.noVersions")}</p>
-        )}
       </div>
 
-      {/* Profile type */}
-      <div className="flex flex-col gap-1.5">
-        <span id="profile-type-label" className={LABEL}>
-          {t("create.type")}
-        </span>
-        <Segmented
-          className="self-start"
+      {/* Single unified build / loader bar */}
+      <div className="flex flex-col gap-2 pt-0.5">
+        <Segmented<BuildChoice>
+          compact
+          className="w-full justify-between"
           disabled={submitting}
-          label={t("create.typeLabel")}
-          value={type}
-          onChange={(t) => {
+          label={t("create.loaderLabel")}
+          value={build}
+          onChange={(next) => {
             playSound("click");
-            setType(t);
+            setBuild(next);
+            setCustomLoaderVersion(null);
+            setSubmitError(null);
           }}
           options={[
-            { value: "vanilla", label: t("profile.vanilla") },
-            { value: "modded", label: t("profile.modded") },
+            { value: "vanilla", label: t("create.vanillaShort") },
+            ...LOADER_ORDER.map((k) => ({
+              value: k,
+              label: LOADER_NAMES[k],
+              disabled:
+                loaderForMc?.options != null &&
+                loaderForMc.options.find((o) => o.loader === k)?.status === "none",
+            })),
           ]}
         />
-        <p className="text-ink-muted text-[0.8125rem]">
-          {type === "vanilla" ? t("create.vanillaNote") : t("create.moddedNote")}
-        </p>
-      </div>
-
-      {/* Modded only: revealed smoothly, and unreachable while hidden */}
-      <div className="reveal" data-open={type === "modded"} inert={type !== "modded"}>
-        <div className="reveal-inner">
-          <div className="flex flex-col gap-4 pt-0.5 pb-1">
-            <div className="flex min-w-0 flex-col gap-1.5">
-              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                <span className={LABEL}>{t("create.loader")}</span>
-                <span
-                  className="text-ink-muted text-right text-[0.75rem] leading-4"
-                  aria-live="polite"
-                >
-                  {loaderFailed ? (
-                    <span className="text-clay-deep">
-                      <span>{t("create.loaderCheckFailed")}</span>{" "}
-                      <button
-                        type="button"
-                        disabled={submitting}
-                        className="focus-visible:ring-ring underline underline-offset-2 outline-hidden focus-visible:ring-2"
-                        onClick={() => {
-                          playSound("click");
-                          setLoaderResult(null);
-                          setLoaderReload((n) => n + 1);
-                        }}
-                      >
-                        {t("common.tryAgain")}
-                      </button>
-                    </span>
-                  ) : loadingLoaders ? (
-                    t("create.loaderChecking")
-                  ) : loaderHints.length > 0 ? (
-                    `${loaderHints.join(". ")}.`
-                  ) : (
-                    ""
-                  )}
-                </span>
-              </div>
-              <Segmented
-                className="self-start"
-                disabled={submitting}
-                label={t("create.loaderLabel")}
-                value={loader}
-                onChange={(k) => {
-                  playSound("click");
-                  setLoader(k);
-                  setLoaderVersion(null);
-                }}
-                options={LOADER_ORDER.map((k) => ({
-                  value: k,
-                  label: LOADER_NAMES[k],
-                  disabled: loadingLoaders || options.find((o) => o.loader === k)?.status !== "ok",
-                }))}
-              />
-            </div>
-
-            {isAdvanced ? (
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <span id="loader-version-label" className={LABEL}>
-                  {t("create.loaderVersion")}
-                </span>
-                <Select
-                  value={chosenLoaderVersion}
-                  disabled={submitting || !current || current.status !== "ok"}
-                  onValueChange={(v) => {
-                    if (typeof v === "string") {
-                      playSound("select");
-                      setLoaderVersion(v);
-                    }
-                  }}
-                  items={(current?.versions ?? []).map((v) => ({
-                    value: v.version,
-                    label:
-                      v.version === current?.recommended
-                        ? t("create.versionRecommended", { version: v.version })
-                        : v.version,
-                  }))}
-                >
-                  <SelectTrigger
-                    aria-labelledby="loader-version-label"
-                    className={cn(FIELD, "min-w-0 justify-between py-0 pr-3 disabled:opacity-50")}
-                  >
-                    <SelectValue
-                      placeholder={loadingLoaders ? t("create.checking") : t("create.noCompatible")}
-                    />
-                  </SelectTrigger>
-                  <SelectContent
-                    alignItemWithTrigger={false}
-                    sideOffset={6}
-                    className="max-h-[min(15rem,var(--available-height))] rounded-xl p-1"
-                  >
-                    {(current?.versions ?? []).map((v) => (
-                      <SelectItem key={v.version} value={v.version} className="rounded-lg py-1.5">
-                        <span className="flex-1">{v.version}</span>
-                        <span className="text-cream/75 pr-4 text-[0.75rem]">
-                          {v.version === current?.recommended
-                            ? t("create.channel.recommended")
-                            : t(CHANNEL_NOTE[v.channel])}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {current?.stale && (
-                  <p className="text-ink-muted text-[0.8125rem]">{t("create.staleLoaders")}</p>
-                )}
-              </div>
-            ) : current?.stale ? (
-              <p className="text-ink-muted text-[0.8125rem]">{t("create.staleLoaders")}</p>
-            ) : null}
+        <span className="sr-only" aria-live="polite">
+          {isModded && !loadingLoaders && currentLoader?.status === "ok"
+            ? t("create.loaderReady", { loader: LOADER_NAMES[build] })
+            : ""}
+        </span>
+        {isModded && currentLoader?.status === "ok" && currentLoader.versions.length > 0 && (
+          <div className="flex items-center justify-between gap-3">
+            <span id="loader-version-label" className="text-graphite shrink-0 text-[0.875rem]">
+              {t("create.loaderVersion")}
+            </span>
+            <Select
+              value={chosenLoaderVersion}
+              disabled={submitting}
+              onValueChange={(v) => {
+                if (typeof v === "string") {
+                  playSound("select");
+                  setCustomLoaderVersion(v === defaultLoaderVersion ? null : v);
+                  setSubmitError(null);
+                }
+              }}
+              items={currentLoader.versions.map((v) => ({
+                value: v.version,
+                label:
+                  v.version === currentLoader.recommended
+                    ? t("create.loaderRecommended", { version: v.version })
+                    : v.version,
+              }))}
+            >
+              <SelectTrigger
+                aria-labelledby="loader-version-label"
+                className={cn(FIELD_COMPACT, "w-[12.5rem] justify-between pr-2.5 pl-3 font-medium")}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent
+                align="end"
+                alignItemWithTrigger={false}
+                sideOffset={6}
+                className="max-h-[min(14rem,var(--available-height))] rounded-xl p-1"
+              >
+                {currentLoader.versions.map((v) => (
+                  <SelectItem key={v.version} value={v.version} className="rounded-lg py-1.5">
+                    {v.version === currentLoader.recommended
+                      ? t("create.loaderRecommended", { version: v.version })
+                      : v.version}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
-        </div>
+        )}
+        {loaderIssue && (
+          <p role="alert" className="text-clay-deep text-[0.8125rem]">
+            {loaderIssue}{" "}
+            {loaderFailed && (
+              <button
+                type="button"
+                disabled={submitting}
+                className="focus-visible:ring-ring underline underline-offset-2 outline-hidden focus-visible:ring-2"
+                onClick={() => {
+                  playSound("click");
+                  setLoaderResult(null);
+                  setLoaderReload((n) => n + 1);
+                }}
+              >
+                {t("common.tryAgain")}
+              </button>
+            )}
+          </p>
+        )}
       </div>
 
       {submitError && (
-        <p role="alert" className="text-clay-deep text-[0.875rem]">
+        <p role="alert" className="text-clay-deep text-[0.8125rem]">
           {submitError}
         </p>
       )}
 
-      <ModalFooter>
-        <button type="button" disabled={submitting} onClick={onCancel} className={BUTTON_QUIET}>
+      <div className="border-graphite/10 mt-1.5 flex items-center justify-end gap-2 border-t pt-3.5">
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={onCancel}
+          className={cn(BUTTON_SMALL_QUIET, "min-h-10 px-3.5 text-[0.875rem]")}
+        >
           {t("common.cancel")}
         </button>
-        <button type="submit" disabled={!canSubmit} className={BUTTON_PRIMARY}>
-          {submitting ? t("create.creating") : t("create.submit")}
+        <button
+          type="submit"
+          disabled={!canSubmit}
+          className={cn(BUTTON_PRIMARY, "min-h-10 rounded-[1rem] px-5 py-1.5 text-[0.875rem]")}
+        >
+          {submitting ? t("create.creating") : t("create.submitShort")}
         </button>
-      </ModalFooter>
+      </div>
     </form>
   );
 }

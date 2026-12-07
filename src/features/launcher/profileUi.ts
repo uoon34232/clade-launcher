@@ -8,9 +8,9 @@ import {
   type VersionCatalog,
 } from "@/lib/profiles/api";
 
-export type VersionFilter = "releases" | "snapshots" | "historical";
+export type VersionFilter = "releases" | "snapshots" | "historical" | "all";
 
-export const FILTER_KEYS: Readonly<Record<VersionFilter, MessageKey>> = {
+export const FILTER_KEYS: Readonly<Record<Exclude<VersionFilter, "all">, MessageKey>> = {
   releases: "create.filter.releases",
   snapshots: "create.filter.snapshots",
   historical: "create.filter.historical",
@@ -44,6 +44,7 @@ export function filterVersions(
   entries: readonly CatalogEntry[],
   filter: VersionFilter,
 ): CatalogEntry[] {
+  if (filter === "all") return [...entries];
   const kinds =
     filter === "releases"
       ? ["release"]
@@ -60,7 +61,7 @@ export function defaultVersion(
   filter: VersionFilter,
 ): string | null {
   const latest =
-    filter === "releases"
+    filter === "releases" || filter === "all"
       ? catalog.latestRelease
       : filter === "snapshots"
         ? catalog.latestSnapshot

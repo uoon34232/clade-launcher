@@ -26,17 +26,10 @@ interface Props {
   selectedProfileId: string | null;
   onSelectProfile: (id: string) => void;
   onCreateProfile: () => void;
-  onOpenProfileSettings: () => void;
-  onOpenProfileFolder: () => void;
+  onManageProfile: (id: string) => void;
   onPlay: () => void;
   /** What the primary button shows for the selected profile. */
   playState: PlayState;
-  onVerifyProfile: () => void;
-  /** The selected profile's game is starting or running, so "Verify files" is unavailable. */
-  verifyDisabled?: boolean;
-  /** Remove the selected profile from Clade (its files are kept). */
-  onRemoveProfile: () => void;
-  removeDisabled?: boolean;
   removedCount?: number;
   onOpenRemovedProfiles?: () => void;
   onOpenSettings: () => void;
@@ -64,12 +57,7 @@ export function LauncherDock(p: Props) {
           selectedId={p.selectedProfileId}
           onSelect={p.onSelectProfile}
           onCreate={p.onCreateProfile}
-          onOpenSettings={p.onOpenProfileSettings}
-          onOpenFolder={p.onOpenProfileFolder}
-          onVerify={p.onVerifyProfile}
-          verifyDisabled={p.verifyDisabled}
-          onRemove={p.onRemoveProfile}
-          removeDisabled={p.removeDisabled}
+          onManage={p.onManageProfile}
           removedCount={p.removedCount}
           onOpenRemoved={p.onOpenRemovedProfiles}
         />

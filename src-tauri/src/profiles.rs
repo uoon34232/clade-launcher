@@ -25,8 +25,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::coded_error::{param, params, CodedError};
 use crate::instances::{
     Instance, InstanceError, InstanceId, InstanceStore, LoaderVersionSpec, NewInstance, Profile,
-    Resolution, SetupState, MAX_RESOLUTION_HEIGHT, MAX_RESOLUTION_WIDTH, MIN_RESOLUTION_HEIGHT,
-    MIN_RESOLUTION_WIDTH,
+    SetupState,
 };
 use crate::loader_options::{self, LoaderOptions, Status};
 use crate::loaders::{Channel, LoaderKind};
@@ -102,9 +101,6 @@ pub struct ProfileDto {
     pub loader_version: Option<String>,
     pub ready: bool,
     pub playtime_seconds: u64,
-    pub memory_mb: Option<u32>,
-    pub resolution: Option<Resolution>,
-    pub jvm_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -272,17 +268,6 @@ impl ProfileError {
                 ("minecraft", minecraft.clone().into()),
             ])),
             Self::Instance(InstanceError::BadName(_)) => CodedError::new("invalid_name", message),
-            Self::Instance(InstanceError::BadJvmArg(_)) => {
-                CodedError::new("invalid_jvm_args", message)
-            }
-            Self::Instance(InstanceError::BadResolution(_)) => {
-                CodedError::new("invalid_resolution", message).with(params([
-                    ("minWidth", MIN_RESOLUTION_WIDTH.into()),
-                    ("maxWidth", MAX_RESOLUTION_WIDTH.into()),
-                    ("minHeight", MIN_RESOLUTION_HEIGHT.into()),
-                    ("maxHeight", MAX_RESOLUTION_HEIGHT.into()),
-                ]))
-            }
             Self::Instance(InstanceError::NotFound(_) | InstanceError::BadId(_)) => {
                 CodedError::new("not_found", message)
             }
@@ -331,9 +316,6 @@ pub fn snapshot(root: &PortableRoot, selected: Option<InstanceId>) -> std::io::R
                     .instance_total(&i.id)
                     .map(|t| t.total_seconds)
                     .unwrap_or(0),
-                memory_mb: i.memory_mb,
-                resolution: i.resolution,
-                jvm_args: i.extra_jvm_args.clone(),
             }
         })
         .collect();
@@ -721,28 +703,6 @@ pub(crate) fn rename_in_store(
     snapshot(root, selected).map_err(CodedError::storage)
 }
 
-pub(crate) fn set_memory_in_store(
-    root: &PortableRoot,
-    iid: &InstanceId,
-    mb: Option<u32>,
-    total_mb: Option<u64>,
-    selected: Option<InstanceId>,
-) -> Result<ProfilesDto, CodedError> {
-    if let Some(m) = mb {
-        let (min, max) = crate::system::memory_limits_mb(total_mb);
-        if m < min || m > max || !m.is_multiple_of(256) {
-            return Err(
-                CodedError::new("invalid_memory", "memory is outside the safe range")
-                    .with(params([("min", min.into()), ("max", max.into())])),
-            );
-        }
-    }
-    InstanceStore::new(root)
-        .set_memory(iid, mb)
-        .map_err(|e| ProfileError::Instance(e).coded())?;
-    snapshot(root, selected).map_err(CodedError::storage)
-}
-
 pub(crate) fn resolve_profile_game_dir(
     root: &PortableRoot,
     iid: &InstanceId,
@@ -841,108 +801,6 @@ pub(crate) async fn rename_profile_inner(
     .map_err(|e| CodedError::storage(format!("profile rename task failed: {e}")))?
 }
 
-pub(crate) async fn set_profile_memory_inner(
-    state: &ProfilesState,
-    settings: &SettingsState,
-    id: &str,
-    mb: Option<u32>,
-) -> Result<ProfilesDto, CodedError> {
-    let iid = InstanceId::new(id).map_err(|e| CodedError::new("not_found", e.to_string()))?;
-    let held = claim_profile_lock(&state.locks, &iid)?;
-    let root = state.root.clone();
-    let selected = settings.last_instance();
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        let total = crate::system::total_memory_mb();
-        set_memory_in_store(&root, &iid, mb, total, selected)
-    })
-    .await
-    .map_err(|e| CodedError::storage(format!("profile memory task failed: {e}")))?
-}
-
-pub(crate) async fn set_profile_resolution_inner(
-    state: &ProfilesState,
-    settings: &SettingsState,
-    id: &str,
-    resolution: Option<Resolution>,
-) -> Result<ProfilesDto, CodedError> {
-    let iid = InstanceId::new(id).map_err(|e| CodedError::new("not_found", e.to_string()))?;
-    let held = claim_profile_lock(&state.locks, &iid)?;
-    let root = state.root.clone();
-    let selected = settings.last_instance();
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        InstanceStore::new(&root)
-            .set_resolution(&iid, resolution)
-            .map_err(|e| ProfileError::Instance(e).coded())?;
-        snapshot(&root, selected).map_err(CodedError::storage)
-    })
-    .await
-    .map_err(|e| CodedError::storage(format!("profile resolution task failed: {e}")))?
-}
-
-pub(crate) async fn set_profile_jvm_args_inner(
-    state: &ProfilesState,
-    settings: &SettingsState,
-    id: &str,
-    args: Vec<String>,
-) -> Result<ProfilesDto, CodedError> {
-    let iid = InstanceId::new(id).map_err(|e| CodedError::new("not_found", e.to_string()))?;
-    let held = claim_profile_lock(&state.locks, &iid)?;
-    let root = state.root.clone();
-    let selected = settings.last_instance();
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        InstanceStore::new(&root)
-            .set_jvm_args(&iid, args)
-            .map_err(|e| ProfileError::Instance(e).coded())?;
-        snapshot(&root, selected).map_err(CodedError::storage)
-    })
-    .await
-    .map_err(|e| CodedError::storage(format!("profile jvm args task failed: {e}")))?
-}
-
-pub(crate) async fn duplicate_profile_inner(
-    state: &ProfilesState,
-    settings: &SettingsState,
-    id: &str,
-    now: i64,
-) -> Result<ProfilesDto, CodedError> {
-    let _guard = state.create_lock.lock().await;
-    let iid = InstanceId::new(id).map_err(|e| CodedError::new("not_found", e.to_string()))?;
-    let held = claim_profile_lock(&state.locks, &iid)?;
-    let root = state.root.clone();
-    let settings_for_dup = settings.clone();
-    tokio::task::spawn_blocking(move || {
-        let _held = held;
-        let store = InstanceStore::new(&root);
-        let source = store
-            .get(&iid)
-            .map_err(|e| ProfileError::Instance(e).coded())?;
-        let listing = store.list().map_err(CodedError::storage)?;
-        let copy_name = next_duplicate_name(&source.name, &listing);
-        let created = store
-            .duplicate(&iid, &copy_name, now)
-            .map_err(|e| match e {
-                InstanceError::NotFound(_) | InstanceError::BadId(_) => {
-                    CodedError::new("not_found", e.to_string())
-                }
-                _ => CodedError::new("duplicate_failed", e.to_string()),
-            })?;
-        if let Err(e) = settings_for_dup.set_last_instance(Some(created.id.clone())) {
-            tracing::warn!(error = %e, "could not remember the duplicated profile as selected");
-        }
-        snapshot(&root, Some(created.id)).map_err(CodedError::storage)
-    })
-    .await
-    .map_err(|e| {
-        CodedError::new(
-            "duplicate_failed",
-            format!("profile duplicate task failed: {e}"),
-        )
-    })?
-}
-
 // ------------------------------------------------------------------------------ Tauri commands
 
 fn fetcher(f: &Result<HttpFetcher, String>) -> Result<&HttpFetcher, CodedError> {
@@ -1034,16 +892,6 @@ pub async fn rename_profile(
 }
 
 #[tauri::command]
-pub async fn set_profile_memory(
-    state: State<'_, ProfilesState>,
-    settings: State<'_, SettingsState>,
-    id: String,
-    mb: Option<u32>,
-) -> Result<ProfilesDto, CodedError> {
-    set_profile_memory_inner(&state, &settings, &id, mb).await
-}
-
-#[tauri::command]
 pub async fn set_profile_version(
     state: State<'_, ProfilesState>,
     settings: State<'_, SettingsState>,
@@ -1066,35 +914,6 @@ pub async fn set_profile_version(
         now_unix(),
     )
     .await
-}
-
-#[tauri::command]
-pub async fn duplicate_profile(
-    state: State<'_, ProfilesState>,
-    settings: State<'_, SettingsState>,
-    id: String,
-) -> Result<ProfilesDto, CodedError> {
-    duplicate_profile_inner(&state, &settings, &id, now_unix()).await
-}
-
-#[tauri::command]
-pub async fn set_profile_resolution(
-    state: State<'_, ProfilesState>,
-    settings: State<'_, SettingsState>,
-    id: String,
-    resolution: Option<Resolution>,
-) -> Result<ProfilesDto, CodedError> {
-    set_profile_resolution_inner(&state, &settings, &id, resolution).await
-}
-
-#[tauri::command]
-pub async fn set_profile_jvm_args(
-    state: State<'_, ProfilesState>,
-    settings: State<'_, SettingsState>,
-    id: String,
-    args: Vec<String>,
-) -> Result<ProfilesDto, CodedError> {
-    set_profile_jvm_args_inner(&state, &settings, &id, args).await
 }
 
 #[tauri::command]
@@ -1242,18 +1061,7 @@ mod tests {
         NewInstance::vanilla(name, mc).unwrap()
     }
     fn modded(name: &str, mc: &str, kind: LoaderKind, spec: LoaderVersionSpec) -> NewInstance {
-        NewInstance {
-            name: name.into(),
-            minecraft: McVersion::new(mc).unwrap(),
-            profile: Profile::Modded {
-                loader: kind,
-                loader_version: spec,
-            },
-            java: JavaChoice::Auto,
-            memory_mb: None,
-            resolution: None,
-            extra_jvm_args: vec![],
-        }
+        NewInstance::modded(name, mc, kind, spec).unwrap()
     }
     async fn create(e: &Env, req: NewInstance) -> Result<ProfilesDto, ProfileError> {
         create_verified(&e.global, &e.loaders, &e.root, &e.settings, req, 1000).await
@@ -1617,6 +1425,7 @@ mod tests {
 
     #[test]
     fn dto_wire_format_is_camel_case_with_snake_case_enums() {
+        assert_eq!(vanilla("A", "1.21.4").java, JavaChoice::Auto);
         let json = serde_json::to_value(ProfileDto {
             id: "a".into(),
             name: "n".into(),
@@ -1626,18 +1435,12 @@ mod tests {
             loader_version: Some("21.4.158".into()),
             ready: false,
             playtime_seconds: 5,
-            memory_mb: Some(4096),
-            resolution: Some(Resolution {
-                width: 1280,
-                height: 720,
-            }),
-            jvm_args: vec!["-XX:+UseStringDeduplication".into()],
         })
         .unwrap();
         assert_eq!(json["playtimeSeconds"], 5);
-        assert_eq!(json["memoryMb"], 4096);
-        assert_eq!(json["resolution"]["width"], 1280);
-        assert_eq!(json["jvmArgs"][0], "-XX:+UseStringDeduplication");
+        assert!(json.get("memoryMb").is_none());
+        assert!(json.get("resolution").is_none());
+        assert!(json.get("jvmArgs").is_none());
         assert_eq!(json["loader"], "neoforge");
         assert_eq!(json["loaderVersion"], "21.4.158");
         let cat = serde_json::to_value(catalog_dto(
@@ -1687,13 +1490,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_reports_memory_mb_and_sorted_unreadable_folders_ignoring_removed() {
+    async fn snapshot_ignores_legacy_override_fields_and_reports_sorted_unreadable_folders() {
         let e = env();
         let a = create(&e, vanilla("First", "1.21.4")).await.unwrap();
-        let mut req_b = vanilla("Second", "1.20.1");
-        req_b.memory_mb = Some(4096);
-        let b = create(&e, req_b).await.unwrap();
+        let b = create(&e, vanilla("Second", "1.20.1")).await.unwrap();
         let (id_a, id_b) = (a.profiles[0].id.clone(), b.profiles[1].id.clone());
+
+        // Inject legacy override fields onto `Second`'s on-disk `instance.json`; it must still load cleanly.
+        let b_manifest = InstanceStore::new(&e.root)
+            .dirs(&InstanceId::new(&id_b).unwrap())
+            .manifest_file();
+        let mut raw_b: serde_json::Value =
+            serde_json::from_slice(&fs::read(&b_manifest).unwrap()).unwrap();
+        raw_b["memory_mb"] = serde_json::json!(4096);
+        raw_b["resolution"] = serde_json::json!({ "width": 1280, "height": 720 });
+        raw_b["jvm_args"] = serde_json::json!(["-Xmx8G"]);
+        raw_b["extra_jvm_args"] = serde_json::json!(["-XX:+UseG1GC"]);
+        fs::write(&b_manifest, serde_json::to_vec_pretty(&raw_b).unwrap()).unwrap();
 
         let inst_dir = e.root.instances_dir();
         fs::create_dir_all(inst_dir.join("zeta-corrupt")).unwrap();
@@ -1704,22 +1517,8 @@ mod tests {
         fs::write(inst_dir.join("stray-note.txt"), b"ignored").unwrap();
 
         let snap = snapshot(&e.root, None).unwrap();
-        assert_eq!(
-            snap.profiles
-                .iter()
-                .find(|p| p.id == id_a)
-                .unwrap()
-                .memory_mb,
-            None
-        );
-        assert_eq!(
-            snap.profiles
-                .iter()
-                .find(|p| p.id == id_b)
-                .unwrap()
-                .memory_mb,
-            Some(4096)
-        );
+        assert!(snap.profiles.iter().any(|p| p.id == id_a));
+        assert!(snap.profiles.iter().any(|p| p.id == id_b));
         assert_eq!(
             snap.unreadable,
             vec!["BadUpper", "alpha-empty", "zeta-corrupt"]
@@ -1842,7 +1641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn profile_locks_guard_rename_and_set_memory_and_release_on_drop() {
+    async fn profile_locks_guard_rename_and_release_on_drop() {
         let e = env();
         let snap = create(&e, vanilla("Locked", "1.21.4")).await.unwrap();
         let id = snap.profiles[0].id.clone();
@@ -1865,26 +1664,12 @@ mod tests {
                 .code,
             "already_running"
         );
-        assert_eq!(
-            set_profile_memory_inner(&state, &e.settings, &id, None)
-                .await
-                .unwrap_err()
-                .code,
-            "already_running"
-        );
         assert_eq!(locks.current(&id), Some(Activity::Launching));
         locks.release(&id);
 
         locks.claim(&id, Activity::Preparing).unwrap();
         assert_eq!(
             rename_profile_inner(&state, &e.settings, &id, "Other")
-                .await
-                .unwrap_err()
-                .code,
-            "busy"
-        );
-        assert_eq!(
-            set_profile_memory_inner(&state, &e.settings, &id, None)
                 .await
                 .unwrap_err()
                 .code,
@@ -1904,70 +1689,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_rename.code, "invalid_name");
         assert_eq!(locks.current(&id), None);
-
-        let (min_mb, _) = crate::system::memory_limits_mb(crate::system::total_memory_mb());
-        let ok_mem = set_profile_memory_inner(&state, &e.settings, &id, Some(min_mb))
-            .await
-            .unwrap();
-        assert_eq!(ok_mem.profiles[0].memory_mb, Some(min_mb));
-        assert_eq!(locks.current(&id), None);
-
-        let err_mem = set_profile_memory_inner(&state, &e.settings, &id, Some(512))
-            .await
-            .unwrap_err();
-        assert_eq!(err_mem.code, "invalid_memory");
-        assert_eq!(locks.current(&id), None);
-
-        for bad_id in ["missing-profile", "../escape", "UPPER"] {
-            assert_eq!(
-                set_profile_memory_inner(&state, &e.settings, bad_id, None)
-                    .await
-                    .unwrap_err()
-                    .code,
-                "not_found"
-            );
-            assert_eq!(locks.current(bad_id), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn set_memory_in_store_validates_bounds_and_step_and_round_trips() {
-        let e = env();
-        let snap = create(&e, vanilla("MemTest", "1.21.4")).await.unwrap();
-        let iid = InstanceId::new(&snap.profiles[0].id).unwrap();
-
-        let total = Some(16_384);
-        let (min, max) = crate::system::memory_limits_mb(total);
-        assert_eq!((min, max), (1024, 12_288));
-
-        for bad in [0, 512, min - 256, max + 256, 32_768, 4000, 1025] {
-            let res = set_memory_in_store(&e.root, &iid, Some(bad), total, Some(iid.clone()));
-            let err = res.unwrap_err();
-            assert_eq!(err.code, "invalid_memory", "mb={bad}");
-            let p = err.params.as_ref().unwrap();
-            assert_eq!(p["min"], min);
-            assert_eq!(p["max"], max);
-        }
-
-        let sel = Some(iid.clone());
-        let set_snap = set_memory_in_store(&e.root, &iid, Some(4096), total, sel.clone()).unwrap();
-        assert_eq!(set_snap.selected.as_deref(), Some(iid.as_str()));
-        assert_eq!(set_snap.profiles[0].memory_mb, Some(4096));
-        assert_eq!(
-            InstanceStore::new(&e.root).get(&iid).unwrap().memory_mb,
-            Some(4096)
-        );
-
-        let cleared_snap = set_memory_in_store(&e.root, &iid, None, total, sel).unwrap();
-        assert_eq!(cleared_snap.profiles[0].memory_mb, None);
-        assert_eq!(
-            InstanceStore::new(&e.root).get(&iid).unwrap().memory_mb,
-            None
-        );
-
-        let missing = InstanceId::new("ghost").unwrap();
-        let err = set_memory_in_store(&e.root, &missing, Some(4096), total, None).unwrap_err();
-        assert_eq!(err.code, "not_found");
     }
 
     #[tokio::test]
@@ -2152,62 +1873,33 @@ mod tests {
         assert_eq!(incompatible.code, "no_compatible_loader");
     }
 
-    #[tokio::test]
-    async fn duplicate_profile_increments_copy_names_clones_files_and_selects_new_copy() {
+    #[test]
+    fn next_duplicate_name_increments_copy_suffixes_and_truncates_within_limit() {
         let e = env();
-        let state = ProfilesState::new(e.root.clone(), Err("unused".into()), Err("unused".into()));
         let store = InstanceStore::new(&e.root);
-        let src = store
+        store
             .create(NewInstance::vanilla("Survival", "1.21.4").unwrap(), 200)
             .unwrap();
-        fs::write(
-            store.dirs(&src.id).game_dir().join("options.txt"),
-            b"gamma:1.0",
-        )
-        .unwrap();
+        let listing1 = store.list().unwrap();
+        assert_eq!(next_duplicate_name("Survival", &listing1), "Survival (2)");
 
-        let snap1 = duplicate_profile_inner(&state, &e.settings, src.id.as_str(), 201)
-            .await
+        store
+            .create(NewInstance::vanilla("Survival (2)", "1.21.4").unwrap(), 201)
             .unwrap();
-        assert_eq!(snap1.profiles.len(), 2);
-        let copy1 = snap1
-            .profiles
-            .iter()
-            .find(|p| p.name == "Survival (2)")
-            .unwrap();
-        assert_eq!(snap1.selected.as_deref(), Some(copy1.id.as_str()));
+        let listing2 = store.list().unwrap();
         assert_eq!(
-            fs::read(
-                store
-                    .dirs(&InstanceId::new(&copy1.id).unwrap())
-                    .game_dir()
-                    .join("options.txt")
-            )
-            .unwrap(),
-            b"gamma:1.0"
+            next_duplicate_name("Survival (2)", &listing2),
+            "Survival (3)"
         );
 
-        // Duplicating "Survival (2)" produces "Survival (3)", not "Survival (2) (2)".
-        let snap2 = duplicate_profile_inner(&state, &e.settings, &copy1.id, 202)
-            .await
-            .unwrap();
-        assert!(snap2.profiles.iter().any(|p| p.name == "Survival (3)"));
-
-        // Long 64-char name truncates cleanly to fit " (2)".
         let long_name = "A".repeat(64);
-        let long_inst = store
-            .create(NewInstance::vanilla(&long_name, "1.21.4").unwrap(), 203)
+        store
+            .create(NewInstance::vanilla(&long_name, "1.21.4").unwrap(), 202)
             .unwrap();
-        let snap3 = duplicate_profile_inner(&state, &e.settings, long_inst.id.as_str(), 204)
-            .await
-            .unwrap();
-        let copy_long = snap3
-            .profiles
-            .iter()
-            .find(|p| p.id != long_inst.id.as_str() && p.name.starts_with("AAAA"))
-            .unwrap();
-        assert!(copy_long.name.chars().count() <= 64);
-        assert!(copy_long.name.ends_with(" (2)"));
+        let listing3 = store.list().unwrap();
+        let copy_long = next_duplicate_name(&long_name, &listing3);
+        assert!(copy_long.chars().count() <= 64);
+        assert!(copy_long.ends_with(" (2)"));
     }
 
     #[tokio::test]

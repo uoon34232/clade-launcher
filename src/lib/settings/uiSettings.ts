@@ -14,7 +14,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isLocale, type Locale } from "@/lib/i18n/core";
 
-export type UiMode = "simple" | "advanced";
 export type ThemeMode = "system" | "light" | "dark";
 export type MotionMode = "system" | "on" | "off";
 /** Whether the translucent window material follows Windows, is always tried, or is never used. */
@@ -40,8 +39,6 @@ export interface UiSettings {
   language: Locale | null;
   /** The Windows display language (a locale name such as `ru-RU`), for the first-run default. */
   systemLocale: string | null;
-  /** Whether the interface hides advanced tuning options (`simple`) or exposes them (`advanced`). */
-  uiMode: UiMode;
   /** Colour palette choice: follow Windows, light paper, or graphite dark. */
   theme: ThemeMode;
   /** Whether decorative motion follows Windows, is always reduced, or is never reduced. */
@@ -65,7 +62,6 @@ export const DEFAULT_UI_SETTINGS: Readonly<UiSettings> = {
   lastPhrase: null,
   language: null,
   systemLocale: null,
-  uiMode: "simple",
   theme: "system",
   reducedMotion: "system",
   transparency: "system",
@@ -143,7 +139,6 @@ export function parseUiSettings(raw: unknown): UiSettings {
       /^[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8}){0,3}$/.test(o.systemLocale)
         ? o.systemLocale
         : null,
-    uiMode: oneOf(o.uiMode, ["simple", "advanced"], "simple"),
     theme: oneOf(o.theme, ["system", "light", "dark"], "system"),
     reducedMotion: oneOf(o.reducedMotion, ["system", "on", "off"], "system"),
     transparency: oneOf(o.transparency, ["system", "on", "off"], "system"),
@@ -284,8 +279,6 @@ async function change(
   }
 }
 
-export const saveUiMode = (mode: UiMode) => change("set_ui_mode", { mode }, { uiMode: mode });
-
 export const saveTheme = (mode: ThemeMode) => change("set_theme", { mode }, { theme: mode });
 
 export const saveReducedMotion = (mode: MotionMode) =>
@@ -319,7 +312,6 @@ export const resetUiSettings = () =>
       soundEnabled: DEFAULT_UI_SETTINGS.soundEnabled,
       soundVolume: DEFAULT_UI_SETTINGS.soundVolume,
       language: null,
-      uiMode: "simple",
       theme: "system",
       reducedMotion: "system",
       transparency: "system",

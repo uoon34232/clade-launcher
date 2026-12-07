@@ -389,27 +389,6 @@ html[lang="ru"] {
   scrollbar-color: rgb(246 240 230 / 0.28) transparent;
 }
 
-/* Modded-only fields in the Create Profile dialog: open and close smoothly, no layout jump. */
-.reveal {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-rows 280ms var(--ease-out-soft),
-    opacity 220ms var(--ease-out-soft);
-}
-.reveal[data-open="true"] {
-  grid-template-rows: 1fr;
-  opacity: 1;
-}
-.reveal-inner {
-  min-height: 0;
-  overflow: hidden;
-  /* room for focus rings that would otherwise be clipped by the overflow */
-  margin: -0.25rem;
-  padding: 0.25rem;
-}
-
 /* The headline is editorial text that happens to be clickable: no background, border, underline
    or icon. Hover only warms the colour a touch and lifts it 2px; focus-visible adds a faint ring. */
 .hero-link {
@@ -1192,18 +1171,15 @@ html[data-glass="on"] .glass-dock .dock-item:hover:not(:disabled) {
     border-color: ButtonText;
   }
 
-  .dock-item:not([role="switch"]),
-  [data-slot="button"] {
+  .dock-item:not([role="switch"]) {
     border: 1px solid ButtonText;
   }
 
-  .dock-item:not([role="switch"]):hover:not(:disabled),
-  [data-slot="button"]:hover:not(:disabled) {
+  .dock-item:not([role="switch"]):hover:not(:disabled) {
     border-color: Highlight;
   }
 
-  .dock-item:not([role="switch"]):disabled,
-  [data-slot="button"]:disabled {
+  .dock-item:not([role="switch"]):disabled {
     opacity: 1;
     color: GrayText;
     border-color: GrayText;
@@ -1343,7 +1319,6 @@ html[data-glass="on"] .glass-dock .dock-item:hover:not(:disabled) {
   [role="button"]:focus-visible,
   [role="switch"]:focus-visible,
   [role="radio"]:focus-visible,
-  [data-slot="button"]:focus-visible,
   [data-slot="select-trigger"]:focus-visible,
   [data-slot="dropdown-menu-trigger"]:focus-visible,
   [tabindex]:not([tabindex="-1"]):focus-visible {
@@ -1410,4 +1385,9 @@ html[data-glass="on"] .glass-dock .dock-item:hover:not(:disabled) {
   [data-slot="select-item"][data-disabled] * {
     color: GrayText !important;
   }
+}
+
+.cape-prism {
+  transition: transform 1080ms var(--ease-out-soft);
+  will-change: transform;
 }

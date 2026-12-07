@@ -84,6 +84,7 @@ describe("version filters", () => {
       "1.14 Pre-Release 1",
     ]);
     expect(filterVersions(entries, "historical").map((x) => x.id)).toEqual(["b1.7.3", "rd-132211"]);
+    expect(filterVersions(entries, "all").map((x) => x.id)).toEqual(entries.map((x) => x.id));
   });
 
   it("preselects the official latest where it exists and the newest listed otherwise", () => {

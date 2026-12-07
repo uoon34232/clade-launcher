@@ -77,6 +77,22 @@ pub fn parse_texture(raw: &str) -> Option<Texture> {
 /// Width and height of a PNG that looks like a Minecraft skin (64 wide times a whole factor, and
 /// as tall as wide, or half as tall for the old format), judged from its header only.
 pub fn skin_size(png: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = png_ihdr_dimensions(png)?;
+    let ok = (64..=MAX_EDGE).contains(&w) && w % 64 == 0 && (h == w || h == w / 2);
+    ok.then_some((w, h))
+}
+
+/// Width and height of a PNG that looks like an official Minecraft cape sheet (`64x32` or a whole
+/// multiple up to `1024`, `64x64` square sheets, or unpadded `22x17` multiples), judged from its
+/// header only.
+pub fn cape_size(png: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = png_ihdr_dimensions(png)?;
+    let sheet = (64..=MAX_EDGE).contains(&w) && w % 64 == 0 && (h == w / 2 || h == w);
+    let compact = (22..=352).contains(&w) && w % 22 == 0 && h * 22 == w * 17;
+    (sheet || compact).then_some((w, h))
+}
+
+fn png_ihdr_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if png.len() > MAX_BYTES
         || png.len() < 33
@@ -88,8 +104,7 @@ pub fn skin_size(png: &[u8]) -> Option<(u32, u32)> {
     }
     let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
-    let ok = (64..=MAX_EDGE).contains(&w) && w % 64 == 0 && (h == w || h == w / 2);
-    ok.then_some((w, h))
+    Some((w, h))
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -507,6 +522,140 @@ impl SkinCache {
     }
 }
 
+/// Content-addressed cache of official Minecraft cape textures (`cache/capes/<texture_id>.png`).
+///
+/// Texture IDs on `textures.minecraft.net/texture/<hex>` are public, immutable hashes and carry no
+/// account UUID or credentials. Anything offline, missing or malformed yields `None` so the UI
+/// draws a neutral cape silhouette without ever failing appearance commands.
+#[derive(Debug, Clone)]
+pub struct CapeCache {
+    dir: PathBuf,
+    locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+}
+
+impl CapeCache {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn path_for(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.png"))
+    }
+
+    fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut guard = lock_mutex(&self.locks);
+        if let Some(existing) = guard.get(id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 64 {
+            guard.retain(|_, v| v.strong_count() > 0);
+        }
+        let created = Arc::new(Mutex::new(()));
+        guard.insert(id.to_owned(), Arc::downgrade(&created));
+        created
+    }
+
+    fn has_valid_cached(&self, id: &str) -> bool {
+        let lock = self.lock_for(id);
+        let _guard = lock_mutex(&lock);
+        read_bounded(&self.path_for(id), MAX_BYTES as u64)
+            .ok()
+            .and_then(|b| cape_size(&b))
+            .is_some()
+    }
+
+    fn commit(&self, id: &str, bytes: &[u8]) -> std::io::Result<bool> {
+        let lock = self.lock_for(id);
+        let _guard = lock_mutex(&lock);
+        let path = self.path_for(id);
+        if read_bounded(&path, MAX_BYTES as u64)
+            .ok()
+            .and_then(|b| cape_size(&b))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        atomic_write(&path, bytes)?;
+        Ok(true)
+    }
+
+    /// Downloads any uncached cape textures among `reported_urls` concurrently within `budget`.
+    pub async fn sync_urls<F: Fetcher>(
+        &self,
+        fetcher: &F,
+        reported_urls: &[String],
+        budget: Duration,
+    ) -> bool {
+        let parsed: Vec<Texture> = {
+            let mut seen = HashSet::new();
+            reported_urls
+                .iter()
+                .filter_map(|u| parse_texture(u))
+                .filter(|t| seen.insert(t.id.clone()))
+                .collect()
+        };
+        if parsed.is_empty() {
+            return false;
+        }
+
+        let changed = Arc::new(AtomicBool::new(false));
+        let cache = self.clone();
+        let changed_for_work = Arc::clone(&changed);
+        let work = async move {
+            let cache_for_plan = cache.clone();
+            let missing = tokio::task::spawn_blocking(move || {
+                parsed
+                    .into_iter()
+                    .filter(|t| !cache_for_plan.has_valid_cached(&t.id))
+                    .take(MAX_PARALLEL)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+
+            if missing.is_empty() {
+                return;
+            }
+
+            futures_util::future::join_all(missing.into_iter().map(|want| {
+                let cache = cache.clone();
+                let changed = Arc::clone(&changed_for_work);
+                async move {
+                    let Ok(bytes) = fetcher.get(&want.url, MAX_BYTES).await else {
+                        return;
+                    };
+                    if cape_size(&bytes).is_none() {
+                        return;
+                    }
+                    let id = want.id;
+                    if let Ok(Ok(true)) =
+                        tokio::task::spawn_blocking(move || cache.commit(&id, &bytes)).await
+                    {
+                        changed.store(true, Ordering::Release);
+                    }
+                }
+            }))
+            .await;
+        };
+
+        let _ = tokio::time::timeout(budget, work).await;
+        changed.load(Ordering::Acquire)
+    }
+
+    /// Returns the cached inline PNG (`data:image/png;base64,...`) for a validated Mojang cape URL.
+    pub fn data_uri(&self, reported_url: &str) -> Option<String> {
+        let t = parse_texture(reported_url)?;
+        let lock = self.lock_for(&t.id);
+        let _guard = lock_mutex(&lock);
+        let bytes = read_bounded(&self.path_for(&t.id), MAX_BYTES as u64).ok()?;
+        cape_size(&bytes)?;
+        Some(format!("data:image/png;base64,{}", base64(&bytes)))
+    }
+}
+
 #[cfg(test)]
 use std::fs;
 
@@ -752,6 +901,59 @@ mod regression_tests {
                 .await;
             assert!(!second.waiting);
             assert!(!second.changed);
+        });
+    }
+
+    #[test]
+    fn cape_cache_validates_sizes_caches_atomically_and_rejects_non_cape_images() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let d = tempfile::tempdir().unwrap();
+            let cache = CapeCache::new(d.path().join("cache").join("capes"));
+            let fetcher = FakeFetcher::new();
+            let id_std = ID_A;
+            let id_compact = ID_B;
+            let id_bad = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
+            fetcher.ok(&url(id_std), png(64, 32, 3));
+            fetcher.ok(&url(id_compact), png(22, 17, 4));
+            fetcher.ok(&url(id_bad), png(50, 50, 5));
+
+            assert_eq!(cape_size(&png(64, 32, 1)), Some((64, 32)));
+            assert_eq!(cape_size(&png(128, 64, 1)), Some((128, 64)));
+            assert_eq!(cape_size(&png(22, 17, 1)), Some((22, 17)));
+            assert_eq!(cape_size(&png(50, 50, 1)), None);
+
+            let urls = vec![
+                format!("http://textures.minecraft.net/texture/{id_std}"),
+                url(id_compact),
+                url(id_bad),
+                "https://evil.example/texture/0123456789abcdef0123456789abcdef".to_owned(),
+            ];
+            assert!(
+                cache
+                    .sync_urls(&fetcher, &urls, Duration::from_secs(5))
+                    .await
+            );
+            assert!(cache
+                .data_uri(&urls[0])
+                .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+            assert!(cache
+                .data_uri(&urls[1])
+                .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+            assert!(cache.data_uri(&urls[2]).is_none());
+            assert!(cache.data_uri(&urls[3]).is_none());
+
+            // Second sync makes zero network requests for already cached capes.
+            let calls_before = fetcher.calls().len();
+            assert!(
+                !cache
+                    .sync_urls(&fetcher, &urls[..2], Duration::from_secs(5))
+                    .await
+            );
+            assert_eq!(fetcher.calls().len(), calls_before);
         });
     }
 }

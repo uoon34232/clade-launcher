@@ -39,9 +39,10 @@ const XSTS_AUTH: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_LOGIN: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
 const MC_ENTITLEMENTS: &str = "https://api.minecraftservices.com/entitlements/mcstore";
 const MC_PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
+const DEVICE_CODE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 
 /// Every URL this module talks to (asserted against the network policy in tests).
-pub const ENDPOINTS: [&str; 7] = [
+pub const ENDPOINTS: [&str; 8] = [
     AUTHORIZE,
     TOKEN,
     XBL_AUTH,
@@ -49,6 +50,7 @@ pub const ENDPOINTS: [&str; 7] = [
     MC_LOGIN,
     MC_ENTITLEMENTS,
     MC_PROFILE,
+    DEVICE_CODE,
 ];
 
 const MAX_BODY: usize = 256 * 1024;
@@ -566,6 +568,188 @@ pub async fn refresh_ms<T: Transport>(t: &T, refresh: &Secret) -> Result<MsToken
     )
     .await?;
     tokens_from(&r, Grant::Refresh)
+}
+
+// ------------------------------------------------------------------------------ Device code sign-in
+
+/// Official Microsoft hosts accepted for `verification_uri` in the OAuth 2.0 device code flow.
+const DEVICE_VERIFICATION_HOSTS: &[&str] = &[
+    "microsoft.com",
+    "www.microsoft.com",
+    "login.live.com",
+    "login.microsoftonline.com",
+];
+
+/// Challenge returned by Microsoft's device authorization endpoint for phone / second-device sign-in.
+pub struct DeviceCodeFlow {
+    /// Kept inside Rust (`Secret`); never sent to the frontend or logs.
+    pub device_code: Secret,
+    /// Short one-time code shown to the user (e.g. `MNCGK7B2`).
+    pub user_code: String,
+    /// Validated HTTPS verification URL on an official Microsoft host (`https://www.microsoft.com/link`).
+    pub verification_uri: String,
+    /// Validated HTTPS URL encoded into the QR code (`https://www.microsoft.com/link?otc=...`).
+    pub qr_uri: String,
+    /// Seconds until the device code expires (`60..=1800`).
+    pub expires_in: u64,
+    /// Recommended polling interval in seconds (`1..=30`).
+    pub interval: u64,
+}
+
+impl fmt::Debug for DeviceCodeFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCodeFlow")
+            .field("device_code", &self.device_code)
+            .field("user_code", &"<redacted>")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+pub enum DevicePoll {
+    /// The person has not finished approving on their phone yet (`authorization_pending`).
+    Pending,
+    /// Microsoft asked us to increase the polling interval by 5 seconds (`slow_down`).
+    SlowDown,
+    /// Approved on the phone; ready to run the Xbox + Minecraft chain.
+    Tokens(MsTokens),
+}
+
+#[derive(Deserialize)]
+struct DeviceCodeResponse {
+    #[serde(default, deserialize_with = "deserialize_opt_secret")]
+    device_code: Option<Secret>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    user_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    verification_uri: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    verification_uri_complete: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    expires_in: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    interval: Option<u64>,
+}
+
+fn validate_verification_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    DEVICE_VERIFICATION_HOSTS
+        .iter()
+        .any(|allowed| host == *allowed)
+        .then_some(url)
+}
+
+fn clean_user_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let ok = (4..=24).contains(&trimmed.len())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && trimmed.chars().any(|c| c.is_ascii_alphanumeric());
+    ok.then(|| trimmed.to_ascii_uppercase())
+}
+
+fn build_qr_uri(verification_url: &Url, complete: Option<&str>) -> String {
+    if let Some(full) = complete.and_then(validate_verification_url) {
+        return full.into();
+    }
+    // `login.live.com/oauth20_remoteconnect.srf` (behind `microsoft.com/link`) requires the
+    // anti-CSRF tokens from its code-entry step and rejects `?otc=` on GET requests for public
+    // Entra apps, so only an explicit `verification_uri_complete` from Microsoft is ever used.
+    verification_url.as_str().to_owned()
+}
+
+/// Starts an OAuth 2.0 device authorization grant (`consumers` tenant) so the user can sign in on a phone.
+pub async fn request_device_code<T: Transport>(t: &T) -> Result<DeviceCodeFlow, AuthError> {
+    let body = form(&[("client_id", CLIENT_ID), ("scope", SCOPE)]);
+    let r = send(
+        t,
+        Method::Post,
+        DEVICE_CODE,
+        vec![("Content-Type", "application/x-www-form-urlencoded".into())],
+        body,
+    )
+    .await?;
+    if r.status >= 500 || r.status == 429 {
+        return Err(AuthError::Offline);
+    }
+    if r.status != 200 {
+        let err: OAuthErrorResponse =
+            serde_json::from_slice(&r.body).map_err(|_| AuthError::BadResponse("not JSON"))?;
+        let code = err.error.as_deref().unwrap_or("unknown");
+        return Err(AuthError::OAuth(code.chars().take(40).collect()));
+    }
+    let resp: DeviceCodeResponse =
+        serde_json::from_slice(&r.body).map_err(|_| AuthError::BadResponse("not JSON"))?;
+    let device_code = resp
+        .device_code
+        .ok_or(AuthError::BadResponse("no device code"))?;
+    let user_code = resp
+        .user_code
+        .as_deref()
+        .and_then(clean_user_code)
+        .ok_or(AuthError::BadResponse("bad user code"))?;
+    let verification_url = resp
+        .verification_uri
+        .as_deref()
+        .and_then(validate_verification_url)
+        .ok_or(AuthError::BadResponse("bad verification uri"))?;
+    let qr_uri = build_qr_uri(&verification_url, resp.verification_uri_complete.as_deref());
+    Ok(DeviceCodeFlow {
+        device_code,
+        user_code,
+        verification_uri: verification_url.into(),
+        qr_uri,
+        expires_in: resp.expires_in.unwrap_or(900).clamp(60, 1800),
+        interval: resp.interval.unwrap_or(5).clamp(1, 30),
+    })
+}
+
+/// Polls Microsoft's token endpoint once for a running device-code sign-in.
+pub async fn poll_device_code<T: Transport>(
+    t: &T,
+    device_code: &Secret,
+) -> Result<DevicePoll, AuthError> {
+    let body = form(&[
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("client_id", CLIENT_ID),
+        ("device_code", device_code.expose()),
+    ]);
+    let r = send(
+        t,
+        Method::Post,
+        TOKEN,
+        vec![("Content-Type", "application/x-www-form-urlencoded".into())],
+        body,
+    )
+    .await?;
+    if r.status >= 500 || r.status == 429 {
+        return Err(AuthError::Offline);
+    }
+    if r.status == 200 {
+        return tokens_from(&r, Grant::Code).map(DevicePoll::Tokens);
+    }
+    let err: OAuthErrorResponse =
+        serde_json::from_slice(&r.body).map_err(|_| AuthError::BadResponse("not JSON"))?;
+    let code = err.error.as_deref().unwrap_or("unknown");
+    match code {
+        "authorization_pending" => Ok(DevicePoll::Pending),
+        "slow_down" => Ok(DevicePoll::SlowDown),
+        "authorization_declined" | "access_denied" => Err(AuthError::Cancelled),
+        "expired_token" | "bad_verification_code" => Err(AuthError::TimedOut),
+        _ => Err(AuthError::OAuth(code.chars().take(40).collect())),
+    }
 }
 
 // ------------------------------------------------------------------------------ Xbox and Minecraft
@@ -1353,5 +1537,81 @@ mod tests {
 
         let mc_sent: Value = serde_json::from_str(&calls[calls.len() - 1].3).unwrap();
         assert_eq!(mc_sent["identityToken"], "XBL3.0 x=1234567890;XSTS-TOKEN");
+    }
+
+    #[tokio::test]
+    async fn device_code_flow_validates_microsoft_urls_redacts_secrets_and_classifies_polls() {
+        let t = FakeTransport::new();
+        t.reply(
+            DEVICE_CODE,
+            200,
+            r#"{"device_code":"SECRET-DEVICE-CODE","user_code":"mncg-k7b2","verification_uri":"https://www.microsoft.com/link","expires_in":900,"interval":5}"#,
+        );
+        let flow = request_device_code(&t).await.unwrap();
+        assert_eq!(flow.user_code, "MNCG-K7B2");
+        assert_eq!(flow.verification_uri, "https://www.microsoft.com/link");
+        assert_eq!(flow.qr_uri, "https://www.microsoft.com/link");
+        assert_eq!(flow.expires_in, 900);
+        assert_eq!(flow.interval, 5);
+        let dbg = format!("{flow:?}");
+        assert!(!dbg.contains("SECRET-DEVICE-CODE"));
+        assert!(!dbg.contains("MNCG-K7B2"));
+
+        // Rejects untrusted or non-HTTPS verification URIs.
+        for bad_uri in [
+            "http://www.microsoft.com/link",
+            "https://phishing-microsoft.example/link",
+            "https://www.microsoft.com:8443/link",
+        ] {
+            t.reply(
+                DEVICE_CODE,
+                200,
+                format!(
+                    r#"{{"device_code":"D","user_code":"ABCD1234","verification_uri":"{bad_uri}","expires_in":900,"interval":5}}"#
+                ),
+            );
+            assert!(matches!(
+                request_device_code(&t).await,
+                Err(AuthError::BadResponse("bad verification uri"))
+            ));
+        }
+
+        // Poll responses: pending, slow_down, declined, expired, and authorized.
+        t.reply(TOKEN, 400, r#"{"error":"authorization_pending"}"#);
+        assert!(matches!(
+            poll_device_code(&t, &flow.device_code).await,
+            Ok(DevicePoll::Pending)
+        ));
+
+        t.reply(TOKEN, 400, r#"{"error":"slow_down"}"#);
+        assert!(matches!(
+            poll_device_code(&t, &flow.device_code).await,
+            Ok(DevicePoll::SlowDown)
+        ));
+
+        t.reply(TOKEN, 400, r#"{"error":"authorization_declined"}"#);
+        assert!(matches!(
+            poll_device_code(&t, &flow.device_code).await,
+            Err(AuthError::Cancelled)
+        ));
+
+        t.reply(TOKEN, 400, r#"{"error":"expired_token"}"#);
+        assert!(matches!(
+            poll_device_code(&t, &flow.device_code).await,
+            Err(AuthError::TimedOut)
+        ));
+
+        t.reply(
+            TOKEN,
+            200,
+            r#"{"access_token":"MS-DEV-ACCESS","refresh_token":"MS-DEV-REFRESH"}"#,
+        );
+        match poll_device_code(&t, &flow.device_code).await.unwrap() {
+            DevicePoll::Tokens(tokens) => {
+                assert_eq!(tokens.access.expose(), "MS-DEV-ACCESS");
+                assert_eq!(tokens.refresh.as_ref().unwrap().expose(), "MS-DEV-REFRESH");
+            }
+            _ => panic!("expected authorized tokens"),
+        }
     }
 }

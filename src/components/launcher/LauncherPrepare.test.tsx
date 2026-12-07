@@ -85,19 +85,7 @@ function makeApi(initial: ProfilesSnapshot) {
     loaderOptions: vi.fn<ProfilesApi["loaderOptions"]>(() => Promise.resolve([])),
     create: vi.fn<ProfilesApi["create"]>(() => Promise.reject(new Error("no"))),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -485,10 +473,12 @@ describe("setting a profile up", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Profile: Survival. Change profile" }),
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Verify files" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Survival" }));
+    const profileDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(profileDialog).getByRole("button", { name: "Verify files" }));
 
-    const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(api.prepare).toHaveBeenCalledWith("survival", { verify: true }));
+    const dialog = screen.getByRole("dialog");
 
     const dockPlay = screen.getByRole<HTMLButtonElement>("button", {
       name: "Repairing…",
@@ -564,10 +554,12 @@ describe("preparing in Russian", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Профиль: Survival. Сменить профиль" }),
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Проверить файлы" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Настроить: Survival" }));
+    const profileDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(profileDialog).getByRole("button", { name: "Проверить файлы" }));
 
-    const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(api.prepare).toHaveBeenCalledWith("survival", { verify: true }));
+    const dialog = screen.getByRole("dialog");
 
     const dockPlay = screen.getByRole<HTMLButtonElement>("button", {
       name: "Восстановление…",

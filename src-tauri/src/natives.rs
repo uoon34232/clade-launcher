@@ -64,12 +64,17 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, std::path::PathBuf)>)
     Ok(())
 }
 
-fn refuse_if_link(path: &Path) -> io::Result<()> {
+fn refuse_if_link(root: &PortableRoot, path: &Path) -> io::Result<()> {
     match is_link(path) {
-        Ok(true) => Err(io::Error::other(format!(
-            "refusing to follow link at {}",
-            path.display()
-        ))),
+        Ok(true) => {
+            let shown = crate::portable::fsutil::strip_prefix_portable(path, root.path())
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .or_else(|| path.file_name().map(std::path::PathBuf::from));
+            Err(io::Error::other(match shown {
+                Some(rel) => format!("refusing to follow link at {}", rel.display()),
+                None => "refusing to follow link".to_owned(),
+            }))
+        }
         Ok(false) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -89,7 +94,7 @@ fn swap_natives_dir(
         )));
     }
     reject_links_between(root.path(), natives_dir)?;
-    refuse_if_link(natives_dir)?;
+    refuse_if_link(root, natives_dir)?;
 
     let parent = natives_dir
         .parent()
@@ -97,7 +102,7 @@ fn swap_natives_dir(
     reject_links_between(root.path(), parent)?;
     fs::create_dir_all(parent)?;
     reject_links_between(root.path(), natives_dir)?;
-    refuse_if_link(natives_dir)?;
+    refuse_if_link(root, natives_dir)?;
 
     let backup = if fs::symlink_metadata(natives_dir).is_ok() {
         let mut nonce = [0u8; 6];
@@ -130,7 +135,7 @@ pub fn extract_natives(
     libraries: &[&Library],
 ) -> Result<usize, NativesError> {
     reject_links_between(root.path(), natives_dir)?;
-    refuse_if_link(natives_dir)?;
+    refuse_if_link(root, natives_dir)?;
 
     let tmp = root.prepare_tmp_dir();
     reject_links_between(root.path(), &tmp)?;
@@ -357,5 +362,31 @@ mod tests {
             ["natives"],
             "no orphaned backup directory left behind"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn link_rejection_strips_raw_portable_root_prefix() {
+        let (d, root) = setup(&[("a/b.jar", jar(&[("x.dll", b"1")]))]);
+        let outside = d.path().join("outside-natives");
+        fs::create_dir_all(&outside).unwrap();
+        let target = root.instances_dir().join("p").join("natives");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&target)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
+
+        let l = lib("a/b.jar", Role::Native { exclude: vec![] });
+        let err = extract_natives(&root, &target, &[&l]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(root.path().to_string_lossy().as_ref()),
+            "error must not contain raw PortableRoot prefix: {msg}"
+        );
+        let _ = fs::remove_dir(&target);
     }
 }

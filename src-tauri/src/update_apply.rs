@@ -330,7 +330,10 @@ fn walk_pkg_tree(dir: &Path, rel_prefix: &str, files: &mut HashSet<String>) -> R
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         if is_link(&path).unwrap_or(true) {
-            return Err(format!("link not allowed in package: {}", path.display()));
+            return Err(format!(
+                "link not allowed in package: {:?}",
+                entry.file_name()
+            ));
         }
         let name = entry
             .file_name()
@@ -643,6 +646,43 @@ pub async fn download_and_stage_with<F: Fetcher, S: Streamer>(
     Ok(staged)
 }
 
+/// ~7.0s total retry schedule (`ERROR_ACCESS_DENIED` = 5 / `ERROR_SHARING_VIOLATION` = 32) so
+/// Windows Defender scanning unsigned executables on slow USB sticks never aborts a file swap.
+const SWAP_RETRY_DELAYS_MS: &[u64] = &[
+    25, 50, 100, 200, 350, 500, 500, 750, 750, 750, 1000, 1000, 1000,
+];
+
+/// ~5.0s total retry schedule when launching a newly staged or newly swapped `Clade.exe`.
+const SPAWN_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 350, 500, 600, 800, 800, 800, 800];
+
+fn retry_on_transient_lock<T>(
+    delays_ms: &[u64],
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e) if fsutil::is_transient_win_lock(&e) && attempt < delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn rel_log_path(root: &Path, path: &Path) -> String {
+    match strip_prefix_portable(path, root) {
+        Some(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+        Some(_) => ".".to_owned(),
+        None => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<path>".to_owned()),
+    }
+}
+
 enum SwapAction {
     ReplacedFile { target: PathBuf, backup: PathBuf },
     CreatedFile { target: PathBuf },
@@ -650,20 +690,28 @@ enum SwapAction {
     CreatedDir { target: PathBuf },
 }
 
-fn rollback_actions(actions: Vec<SwapAction>) -> bool {
+fn rollback_actions(root: &Path, actions: Vec<SwapAction>) -> bool {
     let mut all_ok = true;
     for action in actions.into_iter().rev() {
         match action {
             SwapAction::ReplacedFile { target, backup } => {
-                if let Err(e) = rename_with_retry(&backup, &target) {
-                    tracing::warn!(target = %target.display(), error = %e, "update rollback failed restoring file");
+                if let Err(e) = fsutil::rename_with_delays(&backup, &target, SWAP_RETRY_DELAYS_MS) {
+                    tracing::warn!(
+                        target = %rel_log_path(root, &target),
+                        error = %e,
+                        "update rollback failed restoring file"
+                    );
                     all_ok = false;
                 }
             }
             SwapAction::CreatedFile { target } => {
                 if fs::symlink_metadata(&target).is_ok() {
                     if let Err(e) = remove_file_with_retry(&target) {
-                        tracing::warn!(target = %target.display(), error = %e, "update rollback failed removing created file");
+                        tracing::warn!(
+                            target = %rel_log_path(root, &target),
+                            error = %e,
+                            "update rollback failed removing created file"
+                        );
                         all_ok = false;
                     }
                 }
@@ -671,20 +719,32 @@ fn rollback_actions(actions: Vec<SwapAction>) -> bool {
             SwapAction::ReplacedDir { target, backup } => {
                 if fs::symlink_metadata(&target).is_ok() {
                     if let Err(e) = remove_dir_all_with_retry(&target) {
-                        tracing::warn!(target = %target.display(), error = %e, "update rollback failed clearing replaced dir");
+                        tracing::warn!(
+                            target = %rel_log_path(root, &target),
+                            error = %e,
+                            "update rollback failed clearing replaced dir"
+                        );
                         all_ok = false;
                         continue;
                     }
                 }
                 if let Err(e) = rename_dir_with_lock_wait(&backup, &target) {
-                    tracing::warn!(target = %target.display(), error = %e, "update rollback failed restoring dir");
+                    tracing::warn!(
+                        target = %rel_log_path(root, &target),
+                        error = %e,
+                        "update rollback failed restoring dir"
+                    );
                     all_ok = false;
                 }
             }
             SwapAction::CreatedDir { target } => {
                 if fs::symlink_metadata(&target).is_ok() {
                     if let Err(e) = remove_dir_all_with_retry(&target) {
-                        tracing::warn!(target = %target.display(), error = %e, "update rollback failed removing created dir");
+                        tracing::warn!(
+                            target = %rel_log_path(root, &target),
+                            error = %e,
+                            "update rollback failed removing created dir"
+                        );
                         all_ok = false;
                     }
                 }
@@ -695,7 +755,7 @@ fn rollback_actions(actions: Vec<SwapAction>) -> bool {
 }
 
 fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut r = File::open(src)?;
+    let mut r = retry_on_transient_lock(SWAP_RETRY_DELAYS_MS, || File::open(src))?;
     let mut w = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let res = (|| -> io::Result<()> {
         io::copy(&mut r, &mut w)?;
@@ -710,6 +770,7 @@ fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn swap_file_with_backup(
+    root: &Path,
     src: &Path,
     dst: &Path,
     backup: &Path,
@@ -717,13 +778,15 @@ fn swap_file_with_backup(
     expected_sha256: Option<&str>,
     actions: &mut Vec<SwapAction>,
 ) -> Result<(), String> {
+    let dst_label = rel_log_path(root, dst);
     if is_link(dst).unwrap_or(false) {
-        return Err(format!("refusing to replace link at {}", dst.display()));
+        return Err(format!("refusing to replace link at {dst_label}"));
     }
-    copy_synced(src, tmp).map_err(|e| format!("staging {}: {e}", dst.display()))?;
+    copy_synced(src, tmp).map_err(|e| format!("staging {dst_label}: {e}"))?;
     let res = (|| -> Result<(), String> {
         if let Some(hex) = expected_sha256 {
-            let actual = sha256_hex(tmp).map_err(|e| e.to_string())?;
+            let actual = retry_on_transient_lock(SWAP_RETRY_DELAYS_MS, || sha256_hex(tmp))
+                .map_err(|e| e.to_string())?;
             if !actual.eq_ignore_ascii_case(hex) {
                 return Err("copied executable failed checksum verification".into());
             }
@@ -733,14 +796,15 @@ fn swap_file_with_backup(
             if let Some(bp) = backup.parent() {
                 fs::create_dir_all(bp).map_err(|e| e.to_string())?;
             }
-            rename_with_retry(dst, backup)
-                .map_err(|e| format!("backing up {}: {e}", dst.display()))?;
+            fsutil::rename_with_delays(dst, backup, SWAP_RETRY_DELAYS_MS)
+                .map_err(|e| format!("backing up {dst_label}: {e}"))?;
             actions.push(SwapAction::ReplacedFile {
                 target: dst.to_path_buf(),
                 backup: backup.to_path_buf(),
             });
         }
-        rename_with_retry(tmp, dst).map_err(|e| format!("installing {}: {e}", dst.display()))?;
+        fsutil::rename_with_delays(tmp, dst, SWAP_RETRY_DELAYS_MS)
+            .map_err(|e| format!("installing {dst_label}: {e}"))?;
         if !existed {
             actions.push(SwapAction::CreatedFile {
                 target: dst.to_path_buf(),
@@ -767,39 +831,48 @@ fn rename_dir_with_lock_wait(src: &Path, dst: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-/// Atomically swaps `Clade.exe`, documentation/licenses, and changed WebView2 runtime into
-/// `target_root`, rolling back completely on any error. Never touches user data folders.
-pub fn apply_update_transaction(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionFailure {
+    pub detail: String,
+    pub rolled_back: bool,
+}
+
+fn apply_update_transaction_detailed(
     target_root: &PortableRoot,
     target_exe_name: &str,
     staged_pkg_dir: &Path,
     expected_exe_sha256: &str,
-) -> Result<(), String> {
+) -> Result<(), TransactionFailure> {
+    let pre_err = |detail: String| TransactionFailure {
+        detail,
+        rolled_back: true,
+    };
     if !is_valid_exe_name(target_exe_name) {
-        return Err("invalid target executable name".into());
+        return Err(pre_err("invalid target executable name".into()));
     }
     let staged_exe = staged_pkg_dir.join("Clade.exe");
-    verify_pe_magic(&staged_exe)?;
-    let staged_hex = sha256_hex(&staged_exe).map_err(|e| e.to_string())?;
+    verify_pe_magic(&staged_exe).map_err(pre_err)?;
+    let staged_hex = retry_on_transient_lock(SWAP_RETRY_DELAYS_MS, || sha256_hex(&staged_exe))
+        .map_err(|e| pre_err(e.to_string()))?;
     if !staged_hex.eq_ignore_ascii_case(expected_exe_sha256) {
-        return Err("staged executable digest mismatch".into());
+        return Err(pre_err("staged executable digest mismatch".into()));
     }
-    reject_links_between(target_root.path(), staged_pkg_dir).map_err(|e| e.to_string())?;
+    reject_links_between(target_root.path(), staged_pkg_dir).map_err(|e| pre_err(e.to_string()))?;
 
-    let nonce = random_hex(6).map_err(|e| e.to_string())?;
+    let nonce = random_hex(6).map_err(|e| pre_err(e.to_string()))?;
     let updates_dir = target_root.updates_dir();
     let backup_dir = updates_dir.join(format!("backup-{nonce}"));
-    reject_links_between(target_root.path(), &backup_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+    reject_links_between(target_root.path(), &backup_dir).map_err(|e| pre_err(e.to_string()))?;
+    fs::create_dir_all(&backup_dir).map_err(|e| pre_err(e.to_string()))?;
     let mut actions: Vec<SwapAction> = Vec::new();
+    let root_path = target_root.path();
 
     let result = (|| -> Result<(), String> {
-        let exe_dst = target_root.path().join(target_exe_name);
+        let exe_dst = root_path.join(target_exe_name);
         let exe_backup = backup_dir.join(target_exe_name);
-        let exe_tmp = target_root
-            .path()
-            .join(format!("{target_exe_name}.new-{nonce}.tmp"));
+        let exe_tmp = root_path.join(format!("{target_exe_name}.new-{nonce}.tmp"));
         swap_file_with_backup(
+            root_path,
             &staged_exe,
             &exe_dst,
             &exe_backup,
@@ -810,14 +883,14 @@ pub fn apply_update_transaction(
 
         for name in ["README.txt", "LICENSE", "THIRD-PARTY-NOTICES.txt"] {
             let src = staged_pkg_dir.join(name);
-            let dst = target_root.path().join(name);
+            let dst = root_path.join(name);
             let backup = backup_dir.join(name);
-            let tmp = target_root.path().join(format!("{name}.new-{nonce}.tmp"));
-            swap_file_with_backup(&src, &dst, &backup, &tmp, None, &mut actions)?;
+            let tmp = root_path.join(format!("{name}.new-{nonce}.tmp"));
+            swap_file_with_backup(root_path, &src, &dst, &backup, &tmp, None, &mut actions)?;
         }
 
         let staged_licenses = staged_pkg_dir.join("licenses");
-        let target_licenses = target_root.path().join("licenses");
+        let target_licenses = root_path.join("licenses");
         if is_link(&target_licenses).unwrap_or(false) {
             return Err("licenses folder cannot be a link".into());
         }
@@ -835,7 +908,7 @@ pub fn apply_update_transaction(
             let dst = target_licenses.join(&name);
             let backup = backup_dir.join("licenses").join(&name);
             let tmp = target_licenses.join(format!("{name}.new-{nonce}.tmp"));
-            swap_file_with_backup(&path, &dst, &backup, &tmp, None, &mut actions)?;
+            swap_file_with_backup(root_path, &path, &dst, &backup, &tmp, None, &mut actions)?;
         }
 
         let staged_wv2 = staged_pkg_dir.join("runtimes").join("webview2");
@@ -865,20 +938,41 @@ pub fn apply_update_transaction(
         Ok(())
     })();
 
-    if let Err(err) = result {
-        if rollback_actions(actions) {
+    if let Err(detail) = result {
+        let rolled_back = rollback_actions(root_path, actions);
+        if rolled_back {
             let _ = remove_dir_all_with_retry(&backup_dir);
         } else {
             let preserved = mark_preserved_backup(&backup_dir, &updates_dir, &nonce);
             tracing::warn!(
-                backup = %preserved.display(),
+                backup = %rel_log_path(root_path, &preserved),
                 "preserving update backup after incomplete rollback"
             );
         }
-        return Err(err);
+        return Err(TransactionFailure {
+            detail,
+            rolled_back,
+        });
     }
     let _ = remove_dir_all_with_retry(&backup_dir);
     Ok(())
+}
+
+/// Atomically swaps `Clade.exe`, documentation/licenses, and changed WebView2 runtime into
+/// `target_root`, rolling back completely on any error. Never touches user data folders.
+pub fn apply_update_transaction(
+    target_root: &PortableRoot,
+    target_exe_name: &str,
+    staged_pkg_dir: &Path,
+    expected_exe_sha256: &str,
+) -> Result<(), String> {
+    apply_update_transaction_detailed(
+        target_root,
+        target_exe_name,
+        staged_pkg_dir,
+        expected_exe_sha256,
+    )
+    .map_err(|f| f.detail)
 }
 
 fn mark_preserved_backup(backup_dir: &Path, updates_dir: &Path, nonce: &str) -> PathBuf {
@@ -902,18 +996,21 @@ fn mark_preserved_backup(backup_dir: &Path, updates_dir: &Path, nonce: &str) -> 
 }
 
 fn spawn_clade_exe(exe: &Path, cwd: &Path, args: &[&str]) -> io::Result<()> {
-    // portability-allow: spawns only the verified staged update helper or relaunches the updated Clade executable inside the portable folder
-    let mut cmd = std::process::Command::new(exe);
-    cmd.current_dir(cwd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
-        .env_remove("WEBVIEW2_USER_DATA_FOLDER")
-        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
-    cmd.spawn()?;
-    Ok(())
+    let exe_compat = fsutil::child_compatible_path(exe);
+    let cwd_compat = fsutil::child_compatible_path(cwd);
+    retry_on_transient_lock(SPAWN_RETRY_DELAYS_MS, || {
+        // portability-allow: spawns only the verified staged update helper or relaunches the updated Clade executable inside the portable folder
+        let mut cmd = std::process::Command::new(&exe_compat);
+        cmd.current_dir(&cwd_compat)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
+            .env_remove("WEBVIEW2_USER_DATA_FOLDER")
+            .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        cmd.spawn().map(|_| ())
+    })
 }
 
 fn wait_for_parent_exit(pid: u32) {
@@ -989,6 +1086,29 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn revalidate_staged_under_lock(
+    target_root: &PortableRoot,
+    stage_dir_name: &str,
+    expected_sha256: &str,
+) -> Result<PathBuf, String> {
+    let stage_dir = target_root.updates_dir().join(stage_dir_name);
+    reject_links_between(target_root.path(), &stage_dir).map_err(|e| e.to_string())?;
+    let staged = validate_staged_package(&stage_dir)
+        .map_err(|_| "staged update package failed allowlist validation".to_owned())?;
+    if !staged.exe_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err("staged executable digest mismatch".into());
+    }
+    Ok(stage_dir.join(PACKAGE_ROOT_DIR))
+}
+
+fn classify_transaction_failure(rolled_back: bool) -> StartupMessage {
+    if rolled_back {
+        StartupMessage::UpdateFailed
+    } else {
+        StartupMessage::UpdateRollbackIncomplete
+    }
+}
+
 /// Runs the standalone update swap helper when launched as `<stage>/Clade-Launcher/Clade.exe --apply-update ...`.
 /// Returns `Some(exit_code)` when helper mode ran so callers exit immediately without starting UI.
 pub fn maybe_run_helper_mode() -> Option<i32> {
@@ -1060,34 +1180,49 @@ pub fn maybe_run_helper_mode() -> Option<i32> {
         }
     };
 
-    let staged_pkg = target_root
-        .updates_dir()
-        .join(stage_dir_name)
-        .join(PACKAGE_ROOT_DIR);
-    let apply_res =
-        apply_update_transaction(&target_root, target_exe, &staged_pkg, expected_sha256);
-    drop(lock);
-
     let target_exe_path = target_root.path().join(target_exe);
-    match apply_res {
-        Ok(()) => {
-            if let Err(e) = spawn_clade_exe(&target_exe_path, target_root.path(), &[]) {
-                append_helper_log(&target_root, &e.to_string());
+    let staged_pkg =
+        match revalidate_staged_under_lock(&target_root, stage_dir_name, expected_sha256) {
+            Ok(pkg) => pkg,
+            Err(err) => {
+                drop(lock);
+                append_helper_log(&target_root, &err);
                 startup::show_message(
                     StartupMessage::UpdateFailed,
                     Some(target_root.path()),
-                    Some(&e.to_string()),
+                    Some(&err),
+                );
+                if target_exe_path.is_file() {
+                    let _ = spawn_clade_exe(&target_exe_path, target_root.path(), &[]);
+                }
+                return Some(1);
+            }
+        };
+
+    let apply_res =
+        apply_update_transaction_detailed(&target_root, target_exe, &staged_pkg, expected_sha256);
+    drop(lock);
+
+    match apply_res {
+        Ok(()) => {
+            if let Err(e) = spawn_clade_exe(&target_exe_path, target_root.path(), &[]) {
+                let detail = e.to_string();
+                append_helper_log(&target_root, &detail);
+                startup::show_message(
+                    StartupMessage::UpdateRelaunchFailed,
+                    Some(target_root.path()),
+                    Some(&detail),
                 );
                 return Some(1);
             }
             Some(0)
         }
-        Err(err) => {
-            append_helper_log(&target_root, &err);
+        Err(failure) => {
+            append_helper_log(&target_root, &failure.detail);
             startup::show_message(
-                StartupMessage::UpdateFailed,
+                classify_transaction_failure(failure.rolled_back),
                 Some(target_root.path()),
-                Some(&err),
+                Some(&failure.detail),
             );
             if target_exe_path.is_file() {
                 let _ = spawn_clade_exe(&target_exe_path, target_root.path(), &[]);
@@ -1210,7 +1345,11 @@ pub async fn install_update(
     let (canonical_tag, requested_ver) = parse_release_tag(&tag)
         .ok_or_else(|| CodedError::new("unsupported_value", "invalid release tag"))?;
     let current_ver = parse_release_tag(installed_version_tag()).map(|(_, v)| v);
-    if current_ver.is_some_and(|c| requested_ver <= c) {
+    if current_ver.is_some_and(|c| {
+        requested_ver <= c
+            || (c.channel == update_check::Channel::Stable
+                && requested_ver.channel != update_check::Channel::Stable)
+    }) {
         return Err(CodedError::new(
             "update_unavailable",
             "requested release is not newer than the installed launcher",
@@ -1419,14 +1558,12 @@ pub async fn install_update(
     }
 }
 
-fn verify_staged_helper_or_cleanup(
+fn verify_staged_package_or_cleanup_dir(
     root: &PortableRoot,
     staged: &StagedUpdate,
-    runtime: &ApplyRuntime,
 ) -> Result<PathBuf, CodedError> {
     if !staged.stage_dir_name.starts_with("stage-") || RelPath::new(&staged.stage_dir_name).is_err()
     {
-        runtime.reset_idle();
         return Err(CodedError::new(
             "update_verify_failed",
             "invalid staged update directory",
@@ -1436,10 +1573,13 @@ fn verify_staged_helper_or_cleanup(
     let helper_exe = stage_dir.join(PACKAGE_ROOT_DIR).join("Clade.exe");
     if let Err(err) = reject_links_between(root.path(), &helper_exe)
         .map_err(|e| e.to_string())
-        .and_then(|()| verify_pe_magic(&helper_exe))
         .and_then(|()| {
-            let actual = sha256_hex(&helper_exe).map_err(|e| e.to_string())?;
-            if actual.eq_ignore_ascii_case(&staged.exe_sha256) {
+            let revalidated = validate_staged_package(&stage_dir)
+                .map_err(|_| "staged update package failed allowlist validation".to_owned())?;
+            if revalidated
+                .exe_sha256
+                .eq_ignore_ascii_case(&staged.exe_sha256)
+            {
                 Ok(())
             } else {
                 Err("staged helper executable digest mismatch".into())
@@ -1447,14 +1587,28 @@ fn verify_staged_helper_or_cleanup(
         })
     {
         let _ = remove_dir_all_with_retry(&stage_dir);
-        runtime.reset_idle();
         return Err(CodedError::new("update_verify_failed", err));
     }
     Ok(helper_exe)
 }
 
+#[cfg(test)]
+fn verify_staged_helper_or_cleanup(
+    root: &PortableRoot,
+    staged: &StagedUpdate,
+    runtime: &ApplyRuntime,
+) -> Result<PathBuf, CodedError> {
+    match verify_staged_package_or_cleanup_dir(root, staged) {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            runtime.reset_idle();
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
-pub fn apply_staged_update(
+pub async fn apply_staged_update(
     app: AppHandle,
     state: State<'_, UpdateState>,
     launch: State<'_, LaunchState>,
@@ -1472,7 +1626,6 @@ pub fn apply_staged_update(
             "wait for profile setup to finish before updating",
         ));
     }
-    let target_exe = portable_exe_name(&state.root)?;
     let staged = {
         let mut g = state.apply.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.starting {
@@ -1497,35 +1650,91 @@ pub fn apply_staged_update(
         staged
     };
 
-    let helper_exe = match verify_staged_helper_or_cleanup(&state.root, &staged, &state.apply) {
-        Ok(path) => path,
-        Err(err) => {
+    struct ApplyingGuard<'a> {
+        runtime: &'a ApplyRuntime,
+        restore_ready: bool,
+    }
+    impl Drop for ApplyingGuard<'_> {
+        fn drop(&mut self) {
+            if self.restore_ready {
+                let mut g = self.runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.stage == UpdateStage::Applying {
+                    g.stage = UpdateStage::Ready;
+                }
+            }
+        }
+    }
+    let mut applying_guard = ApplyingGuard {
+        runtime: &state.apply,
+        restore_ready: true,
+    };
+
+    let root_for_verify = state.root.clone();
+    let staged_for_verify = staged.clone();
+    let verify_res =
+        tokio::task::spawn_blocking(move || -> Result<(String, PathBuf), CodedError> {
+            let target_exe = portable_exe_name(&root_for_verify)?;
+            let helper_exe =
+                verify_staged_package_or_cleanup_dir(&root_for_verify, &staged_for_verify)?;
+            Ok((target_exe, helper_exe))
+        })
+        .await
+        .map_err(|e| CodedError::new("update_install_failed", e.to_string()))?;
+
+    let (target_exe, helper_exe) = match verify_res {
+        Ok(pair) => pair,
+        Err(err) if err.code == "update_verify_failed" => {
+            applying_guard.restore_ready = false;
+            state.apply.reset_idle();
             let _ = app.emit(UPDATE_PROGRESS_EVENT, state.apply.snapshot());
+            return Err(err);
+        }
+        Err(err) => {
             return Err(err);
         }
     };
 
-    let pid_str = std::process::id().to_string();
-    let root_str = state.root.path().to_string_lossy().into_owned();
-    let args = [
-        "--apply-update",
-        "--target-root",
-        root_str.as_str(),
-        "--target-exe",
-        target_exe.as_str(),
-        "--wait-pid",
-        pid_str.as_str(),
-        "--stage-dir",
-        staged.stage_dir_name.as_str(),
-        "--exe-sha256",
-        staged.exe_sha256.as_str(),
-    ];
+    if launch.is_busy() {
+        return Err(CodedError::new(
+            "update_game_running",
+            "close Minecraft before applying a launcher update",
+        ));
+    }
+    if prepare.is_busy() {
+        return Err(CodedError::new(
+            "update_prepare_running",
+            "wait for profile setup to finish before updating",
+        ));
+    }
 
-    if let Err(e) = spawn_clade_exe(&helper_exe, state.root.path(), &args) {
-        let mut g = state.apply.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.stage = UpdateStage::Ready;
+    let pid_str = std::process::id().to_string();
+    let root_path = state.root.path().to_path_buf();
+    let root_str = root_path.to_string_lossy().into_owned();
+    let stage_dir_name = staged.stage_dir_name.clone();
+    let exe_sha256 = staged.exe_sha256.clone();
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        let args = [
+            "--apply-update",
+            "--target-root",
+            root_str.as_str(),
+            "--target-exe",
+            target_exe.as_str(),
+            "--wait-pid",
+            pid_str.as_str(),
+            "--stage-dir",
+            stage_dir_name.as_str(),
+            "--exe-sha256",
+            exe_sha256.as_str(),
+        ];
+        spawn_clade_exe(&helper_exe, &root_path, &args)
+    })
+    .await
+    .map_err(|e| CodedError::new("update_install_failed", e.to_string()))?;
+
+    if let Err(e) = spawn_res {
         return Err(CodedError::new("update_install_failed", e.to_string()));
     }
+    applying_guard.restore_ready = false;
 
     let applying = UpdateProgressDto {
         stage: UpdateStage::Applying,
@@ -1897,10 +2106,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let target = d.path().join("Clade.exe");
         let missing_backup = d.path().join("backup").join("Clade.exe");
-        assert!(!rollback_actions(vec![SwapAction::ReplacedFile {
-            target,
-            backup: missing_backup,
-        }]));
+        assert!(!rollback_actions(
+            d.path(),
+            vec![SwapAction::ReplacedFile {
+                target,
+                backup: missing_backup,
+            }]
+        ));
     }
 
     #[tokio::test]
@@ -1991,7 +2203,7 @@ mod tests {
         let tmp = licenses_dir.join("WebView2-Fixed-Version-License.txt.new-test.tmp");
         let mut actions = Vec::new();
 
-        let res = swap_file_with_backup(&src, &dst, &backup, &tmp, None, &mut actions);
+        let res = swap_file_with_backup(root.path(), &src, &dst, &backup, &tmp, None, &mut actions);
         assert!(res.is_err());
         assert!(!tmp.exists(), "tmp must be removed when backup dir fails");
         assert_eq!(fs::read(&dst).unwrap(), b"old-license");
@@ -2007,6 +2219,7 @@ mod tests {
         let wrong_sha = "0".repeat(64);
 
         let res = swap_file_with_backup(
+            root.path(),
             &exe_src,
             &exe_dst,
             &exe_backup,
@@ -2058,6 +2271,22 @@ mod tests {
         assert_eq!(fs::read(&real_lic).unwrap(), b"keep-license");
     }
 
+    fn populate_valid_stage_dir(stage_dir: &Path, exe_bytes: &[u8]) -> PathBuf {
+        let pkg_dir = stage_dir.join(PACKAGE_ROOT_DIR);
+        fs::create_dir_all(pkg_dir.join("licenses")).unwrap();
+        let exe_path = pkg_dir.join("Clade.exe");
+        fs::write(&exe_path, exe_bytes).unwrap();
+        fs::write(pkg_dir.join("README.txt"), b"readme").unwrap();
+        fs::write(pkg_dir.join("LICENSE"), b"apache-2.0").unwrap();
+        fs::write(pkg_dir.join("THIRD-PARTY-NOTICES.txt"), b"notices").unwrap();
+        fs::write(
+            pkg_dir.join("licenses/WebView2-Fixed-Version-License.txt"),
+            b"wv2-lic",
+        )
+        .unwrap();
+        exe_path
+    }
+
     #[test]
     fn verify_staged_helper_or_cleanup_deletes_stage_dir_and_resets_runtime_on_failure() {
         let d = tempfile::tempdir().unwrap();
@@ -2066,11 +2295,8 @@ mod tests {
 
         let stage_name = "stage-deadbeef";
         let stage_dir = root.updates_dir().join(stage_name);
-        let pkg_dir = stage_dir.join(PACKAGE_ROOT_DIR);
-        fs::create_dir_all(&pkg_dir).unwrap();
         let exe_bytes = fake_exe(b"helper");
-        let exe_path = pkg_dir.join("Clade.exe");
-        fs::write(&exe_path, &exe_bytes).unwrap();
+        let _ = populate_valid_stage_dir(&stage_dir, &exe_bytes);
 
         let runtime = ApplyRuntime::default();
         {
@@ -2090,8 +2316,7 @@ mod tests {
         assert!(!stage_dir.exists(), "failed stage dir must be deleted");
         assert_eq!(runtime.snapshot().stage, UpdateStage::Idle);
 
-        fs::create_dir_all(&pkg_dir).unwrap();
-        fs::write(&exe_path, &exe_bytes).unwrap();
+        let exe_path = populate_valid_stage_dir(&stage_dir, &exe_bytes);
         let good_staged = StagedUpdate {
             version: "v0.2.0".into(),
             stage_dir_name: stage_name.into(),
@@ -2101,5 +2326,68 @@ mod tests {
         let resolved = verify_staged_helper_or_cleanup(&root, &good_staged, &runtime).unwrap();
         assert_eq!(resolved, exe_path);
         assert!(stage_dir.exists());
+    }
+
+    #[test]
+    fn helper_lock_revalidation_transient_lock_retries_and_failure_classification_work() {
+        let d = tempfile::tempdir().unwrap();
+        let root = PortableRoot::at(d.path());
+        root.ensure_layout().unwrap();
+
+        // 1. Transient Defender locks (`os error 5` and `os error 32`) retry and recover;
+        //    non-lock errors fail without sleeping through the schedule.
+        let mut calls = 0usize;
+        let val = retry_on_transient_lock(&[1, 1, 1], || {
+            calls += 1;
+            match calls {
+                1 => Err(io::Error::from_raw_os_error(32)),
+                2 => Err(io::Error::from_raw_os_error(5)),
+                _ => Ok(99u32),
+            }
+        })
+        .unwrap();
+        assert_eq!(val, 99);
+        assert_eq!(calls, 3);
+
+        let mut fatal_calls = 0usize;
+        let fatal = retry_on_transient_lock(&[1, 1, 1], || -> io::Result<()> {
+            fatal_calls += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        });
+        assert!(fatal.is_err());
+        assert_eq!(fatal_calls, 1);
+
+        // 2. Post-lock helper re-validation catches tampered package entries and mismatched digests.
+        let stage_name = "stage-cafebabe";
+        let stage_dir = root.updates_dir().join(stage_name);
+        let exe_bytes = fake_exe(b"locked-helper");
+        let exe_hex = sha256_bytes_hex(&exe_bytes);
+        let _ = populate_valid_stage_dir(&stage_dir, &exe_bytes);
+
+        let pkg = revalidate_staged_under_lock(&root, stage_name, &exe_hex).unwrap();
+        assert_eq!(pkg, stage_dir.join(PACKAGE_ROOT_DIR));
+        assert!(revalidate_staged_under_lock(&root, stage_name, &"f".repeat(64)).is_err());
+
+        fs::write(pkg.join("forbidden.tmp"), b"tamper").unwrap();
+        assert!(revalidate_staged_under_lock(&root, stage_name, &exe_hex).is_err());
+
+        // 3. Truthful failure classification and path-stripped relative log formatting.
+        assert_eq!(
+            classify_transaction_failure(true),
+            StartupMessage::UpdateFailed
+        );
+        assert_eq!(
+            classify_transaction_failure(false),
+            StartupMessage::UpdateRollbackIncomplete
+        );
+        let rel = rel_log_path(
+            root.path(),
+            &root.updates_dir().join("backup-preserved-123"),
+        );
+        assert!(
+            !rel.contains(&d.path().to_string_lossy().into_owned()),
+            "rel_log_path must strip PortableRoot prefix: {rel}"
+        );
+        assert!(rel.contains("backup-preserved-123"));
     }
 }

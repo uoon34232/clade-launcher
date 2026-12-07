@@ -33,18 +33,130 @@ fn wide_null(p: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Atomically renames `src` over `dst` (flushing directory metadata with `MOVEFILE_WRITE_THROUGH` on
-/// Windows) and retries transient Windows Defender / Indexer locks (`os error 5` and `32`).
-pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+fn to_abs_verbatim(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        crate::system::to_verbatim_win32(p)
+    } else {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        crate::system::to_verbatim_win32(&abs)
+    }
+}
+
+fn verbatim_wide_null(p: &Path) -> Vec<u16> {
+    wide_null(&to_abs_verbatim(p))
+}
+
+fn strip_verbatim_win32(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const BS: u16 = b'\\' as u16;
+    const SL: u16 = b'/' as u16;
+    const Q: u16 = b'?' as u16;
+
+    if wide.len() >= 8
+        && wide[..4] == [BS, BS, Q, BS]
+        && (wide[4] == u16::from(b'U') || wide[4] == u16::from(b'u'))
+        && (wide[5] == u16::from(b'N') || wide[5] == u16::from(b'n'))
+        && (wide[6] == u16::from(b'C') || wide[6] == u16::from(b'c'))
+        && wide[7] == BS
+    {
+        let mut out = Vec::with_capacity(wide.len() - 6);
+        out.extend_from_slice(&[BS, BS]);
+        out.extend_from_slice(&wide[8..]);
+        return PathBuf::from(OsString::from_wide(&out));
+    }
+
+    if wide.len() >= 7
+        && wide[..4] == [BS, BS, Q, BS]
+        && u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && wide[5] == u16::from(b':')
+        && (wide[6] == BS || wide[6] == SL)
+    {
+        return PathBuf::from(OsString::from_wide(&wide[4..]));
+    }
+
+    path.to_path_buf()
+}
+
+fn has_verbatim_prefix(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const BS: u16 = b'\\' as u16;
+    const Q: u16 = b'?' as u16;
+    let mut it = path.as_os_str().encode_wide();
+    matches!(
+        (it.next(), it.next(), it.next(), it.next()),
+        (Some(BS), Some(BS), Some(Q), Some(BS))
+    )
+}
+
+/// Queries Win32 `GetShortPathNameW` (via an extended-length verbatim path) and returns the
+/// stripped non-verbatim `8.3` short path whenever Windows provides one distinct from `path`.
+pub fn short_path_if_available(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let stripped = strip_verbatim_win32(path);
+    let in_wide = verbatim_wide_null(path);
+    // SAFETY: `in_wide` is NUL-terminated UTF-16; a null output buffer with length 0 queries
+    // the required buffer size in UTF-16 code units (including terminating NUL).
+    let needed = unsafe { GetShortPathNameW(in_wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (needed as usize) + 1];
+    // SAFETY: `in_wide` and `buf` are valid for the duration of the call.
+    let written =
+        unsafe { GetShortPathNameW(in_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || (written as usize) >= buf.len() {
+        return None;
+    }
+    let raw_short = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+    let short_clean = strip_verbatim_win32(&raw_short);
+    if !short_clean.as_os_str().is_empty()
+        && short_clean != stripped
+        && !has_verbatim_prefix(&short_clean)
+    {
+        Some(short_clean)
+    } else {
+        None
+    }
+}
+
+/// Normalizes `path` for child processes (`CreateProcessW` `current_dir`, Java 8, and Forge CLI
+/// arguments) that reject `\\?\` verbatim prefixes: strips `\\?\UNC\server\share...` and
+/// `\\?\<drive>:\...`, and when the stripped UTF-16 length is `>= 248`, queries Win32
+/// `GetShortPathNameW` via `to_verbatim_win32` and returns the shorter `8.3` non-verbatim path if
+/// available.
+pub fn child_compatible_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    let stripped = strip_verbatim_win32(path);
+    let stripped_len = stripped.as_os_str().encode_wide().count();
+    if stripped_len >= 248 {
+        if let Some(short_clean) = short_path_if_available(path) {
+            if short_clean.as_os_str().encode_wide().count() < stripped_len {
+                return short_clean;
+            }
+        }
+    }
+    stripped
+}
+
+/// Atomically renames `src` over `dst` using extended-length verbatim Win32 paths and a custom
+/// transient-lock retry schedule (`ERROR_ACCESS_DENIED` = 5, `ERROR_SHARING_VIOLATION` = 32).
+pub fn rename_with_delays(src: &Path, dst: &Path, delays_ms: &[u64]) -> io::Result<()> {
     let mut attempt = 0usize;
+    let src_w = verbatim_wide_null(src);
+    let dst_w = verbatim_wide_null(dst);
     loop {
         let res = {
             use windows_sys::Win32::Storage::FileSystem::{
                 MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
             };
-            let src_w = wide_null(src);
-            let dst_w = wide_null(dst);
-            // SAFETY: Both buffers are NUL-terminated UTF-16 and outlive the call.
+            // SAFETY: Both buffers are NUL-terminated verbatim UTF-16 and outlive the call.
             let ok = unsafe {
                 MoveFileExW(
                     src_w.as_ptr(),
@@ -60,8 +172,8 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
         };
         match res {
             Ok(()) => return Ok(()),
-            Err(e) if is_transient_win_lock(&e) && attempt < RETRY_DELAYS_MS.len() => {
-                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            Err(e) if is_transient_win_lock(&e) && attempt < delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -69,16 +181,22 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Atomically renames `src` over `dst` (flushing directory metadata with `MOVEFILE_WRITE_THROUGH` on
+/// Windows) and retries transient Windows Defender / Indexer locks (`os error 5` and `32`).
+pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_with_delays(src, dst, RETRY_DELAYS_MS)
+}
+
 /// Moves `src` to `dst` ONLY if `dst` does not already exist (no `MOVEFILE_REPLACE_EXISTING`),
 /// retrying transient scan locks on `src`. Never overwrites an existing backup.
 pub fn move_new_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     let mut attempt = 0usize;
+    let src_w = verbatim_wide_null(src);
+    let dst_w = verbatim_wide_null(dst);
     loop {
         let res = {
             use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-            let src_w = wide_null(src);
-            let dst_w = wide_null(dst);
-            // SAFETY: Both buffers are NUL-terminated UTF-16 and outlive the call.
+            // SAFETY: Both buffers are NUL-terminated verbatim UTF-16 and outlive the call.
             let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
             if ok != 0 {
                 Ok(())
@@ -126,10 +244,7 @@ pub fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
     loop {
         match is_link(path) {
             Ok(true) => {
-                return Err(io::Error::other(format!(
-                    "refusing to remove link directory {}",
-                    path.display()
-                )));
+                return Err(io::Error::other("refusing to remove link directory"));
             }
             Ok(false) => break,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -188,11 +303,33 @@ pub fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn volume_root_wide_null(root_anc: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let clean = strip_verbatim_win32(root_anc);
+    let mut wide: Vec<u16> = clean
+        .as_os_str()
+        .encode_wide()
+        .map(|ch| {
+            if ch == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                ch
+            }
+        })
+        .collect();
+    if !wide.is_empty() && wide.last().copied() != Some(u16::from(b'\\')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    wide
+}
+
 /// Allocation unit (cluster size) in bytes for the volume holding `path`, clamped to a sane
 /// `4 KiB..=1 MiB` range. Matters on exFAT USB drives with 128–256 KiB clusters.
 pub fn cluster_size_bytes(path: &Path) -> u64 {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
-    let mut dir = path;
+    let verbatim = to_abs_verbatim(path);
+    let mut dir: &Path = &verbatim;
     while !dir.exists() {
         let Some(p) = dir.parent() else {
             return 4096;
@@ -200,12 +337,12 @@ pub fn cluster_size_bytes(path: &Path) -> u64 {
         dir = p;
     }
     let root_anc = dir.ancestors().last().unwrap_or(dir);
-    let wide = wide_null(root_anc);
+    let wide = volume_root_wide_null(root_anc);
     let mut spc = 0u32;
     let mut bps = 0u32;
     let mut free_c = 0u32;
     let mut total_c = 0u32;
-    // SAFETY: `wide` is NUL-terminated and all out pointers are valid scalars.
+    // SAFETY: `wide` is NUL-terminated (with a trailing `\` on UNC roots) and all out pointers are valid scalars.
     let ok =
         unsafe { GetDiskFreeSpaceW(wide.as_ptr(), &mut spc, &mut bps, &mut free_c, &mut total_c) };
     if ok != 0 && spc > 0 && bps > 0 {
@@ -216,10 +353,7 @@ pub fn cluster_size_bytes(path: &Path) -> u64 {
 
 fn check_not_link_if_exists(p: &Path) -> io::Result<bool> {
     match is_link(p) {
-        Ok(true) => Err(io::Error::other(format!(
-            "refusing to atomic_write through a link at {}",
-            p.display()
-        ))),
+        Ok(true) => Err(io::Error::other("refusing to atomic_write through a link")),
         Ok(false) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -304,10 +438,9 @@ pub(crate) fn strip_prefix_portable(target: &Path, base: &Path) -> Option<PathBu
 pub fn reject_links_between(base: &Path, target: &Path) -> io::Result<()> {
     match is_link(base) {
         Ok(true) => {
-            return Err(io::Error::other(format!(
-                "refusing to follow link at {}",
-                base.display()
-            )))
+            return Err(io::Error::other(
+                "refusing to follow link at base directory",
+            ))
         }
         Ok(false) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -322,12 +455,7 @@ pub fn reject_links_between(base: &Path, target: &Path) -> io::Result<()> {
             _ => return Err(io::Error::other("unexpected path component")),
         }
         match is_link(&cur) {
-            Ok(true) => {
-                return Err(io::Error::other(format!(
-                    "refusing to follow link at {}",
-                    cur.display()
-                )))
-            }
+            Ok(true) => return Err(io::Error::other("refusing to follow link in relative path")),
             Ok(false) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => break, // nothing deeper exists yet
             Err(e) => return Err(e),
@@ -569,8 +697,107 @@ mod tests {
         let link = d.path().join("link");
         create_junction(&link, &outside);
 
-        assert!(remove_dir_all_with_retry(&link).is_err());
+        let err = remove_dir_all_with_retry(&link).unwrap_err();
+        let root_str = d.path().to_string_lossy();
+        assert!(
+            !err.to_string().contains(root_str.as_ref()),
+            "link error must not leak raw path: {err}"
+        );
         assert!(outside.join("keep.txt").is_file());
         assert!(remove_dir_all_with_retry(&d.path().join("missing")).is_ok());
+
+        let write_err = atomic_write(&link.join("f.json"), b"nope").unwrap_err();
+        assert!(!write_err.to_string().contains(root_str.as_ref()));
+        let between_err = reject_links_between(d.path(), &link.join("f.json")).unwrap_err();
+        assert!(!between_err.to_string().contains(root_str.as_ref()));
+    }
+
+    #[test]
+    fn long_paths_past_max_path_support_rename_move_quarantine_and_cluster_size() {
+        let d = tempfile::tempdir().unwrap();
+        let seg = "maven_nested_segment_".to_owned() + &"x".repeat(35);
+        let mut deep_dir = d.path().to_path_buf();
+        for _ in 0..6 {
+            deep_dir.push(&seg);
+        }
+        assert!(deep_dir.as_os_str().len() > 290);
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        let part = deep_dir.join("library-1.21.4-client.jar.part");
+        let final_jar = deep_dir.join("library-1.21.4-client.jar");
+        fs::write(&part, b"jar-bytes").unwrap();
+        rename_with_retry(&part, &final_jar).unwrap();
+        assert_eq!(fs::read(&final_jar).unwrap(), b"jar-bytes");
+
+        let quarantined = quarantine_corrupt(&final_jar).unwrap();
+        assert!(!final_jar.exists());
+        assert_eq!(fs::read(&quarantined).unwrap(), b"jar-bytes");
+
+        let json_path = deep_dir.join("manifest.json");
+        atomic_write(&json_path, b"{}").unwrap();
+        assert_eq!(fs::read(&json_path).unwrap(), b"{}");
+
+        let cluster = cluster_size_bytes(&deep_dir.join("not-created-yet"));
+        assert!((4096..=1024 * 1024).contains(&cluster));
+
+        let _ = remove_dir_all_with_retry(&d.path().join(&seg));
+    }
+
+    #[test]
+    fn child_compatible_path_strips_verbatim_and_never_emits_extended_prefix() {
+        assert_eq!(
+            child_compatible_path(Path::new(r"\\?\D:\Games\Clade")),
+            PathBuf::from(r"D:\Games\Clade")
+        );
+        assert_eq!(
+            child_compatible_path(Path::new(r"\\?\UNC\nas\share\Clade")),
+            PathBuf::from(r"\\nas\share\Clade")
+        );
+        assert_eq!(
+            child_compatible_path(Path::new(r"\\?\unc\nas\share\Clade")),
+            PathBuf::from(r"\\nas\share\Clade")
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let seg = "long_instance_folder_".to_owned() + &"a".repeat(35);
+        let mut deep = d.path().to_path_buf();
+        for _ in 0..6 {
+            deep.push(&seg);
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let verbatim_deep = crate::system::to_verbatim_win32(&deep);
+        let compat = child_compatible_path(&verbatim_deep);
+        assert!(
+            !compat.to_string_lossy().starts_with(r"\\?\"),
+            "child_compatible_path must never return verbatim prefix: {}",
+            compat.display()
+        );
+        assert!(compat.is_dir());
+        let _ = remove_dir_all_with_retry(&d.path().join(&seg));
+    }
+
+    #[test]
+    fn volume_root_wide_null_appends_trailing_backslash_for_unc_and_drive_roots() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let decode = |w: Vec<u16>| {
+            OsString::from_wide(&w[..w.len() - 1])
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            decode(volume_root_wide_null(Path::new(r"\\server\share"))),
+            r"\\server\share\"
+        );
+        assert_eq!(
+            decode(volume_root_wide_null(Path::new(r"\\server\share\"))),
+            r"\\server\share\"
+        );
+        assert_eq!(
+            decode(volume_root_wide_null(Path::new(r"\\?\UNC\server\share"))),
+            r"\\server\share\"
+        );
+        assert_eq!(decode(volume_root_wide_null(Path::new(r"D:\"))), r"D:\");
     }
 }

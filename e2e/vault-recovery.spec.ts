@@ -240,6 +240,7 @@ test.describe("Sign in again on a locked vault", () => {
     await d.getByRole("button", { name: text("common.continue") }).click();
 
     await expect(d.getByRole("heading", { name: text("signin.againTitle") })).toBeVisible();
+    await d.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await expect(d.getByRole("alert")).toHaveText(text("error.signIn.approval_required"));
     await d.getByRole("button", { name: text("common.close") }).click();
     await expect(dialog(page)).toHaveCount(0);
@@ -393,9 +394,7 @@ test.describe("in the account dialog", () => {
 
     await forgot(d).click();
     await expect(d.getByRole("group", { name: text("recovery.title") })).toBeVisible();
-    await expect(
-      d.getByRole("button", { name: text("accountModal.signOutRemove") }),
-    ).toBeDisabled();
+    await expect(d.getByRole("button", { name: text("accountModal.signOutShort") })).toBeDisabled();
     await expect(d.getByRole("button", { name: text("common.done") })).toBeDisabled();
     // the dialog around it holds still
     await page.keyboard.press("Escape");
@@ -406,7 +405,7 @@ test.describe("in the account dialog", () => {
     await expect(d.getByLabel(text("common.passphrase"))).toBeVisible();
     await expect(forgot(d)).toBeFocused();
     await expect(d.getByRole("button", { name: text("common.done") })).toBeEnabled();
-    await expect(d.getByRole("button", { name: text("accountModal.signOutRemove") })).toBeEnabled();
+    await expect(d.getByRole("button", { name: text("accountModal.signOutShort") })).toBeEnabled();
     expect(await backend.calls("reset_vault")).toHaveLength(0);
 
     // Hold reset_vault in flight to verify inline busy state and modal lock
@@ -417,9 +416,7 @@ test.describe("in the account dialog", () => {
     await expect(working).toBeVisible();
     await expect(working).toBeDisabled();
     await expect(keepTrying(d)).toBeDisabled();
-    await expect(
-      d.getByRole("button", { name: text("accountModal.signOutRemove") }),
-    ).toBeDisabled();
+    await expect(d.getByRole("button", { name: text("accountModal.signOutShort") })).toBeDisabled();
     await expect(d.getByRole("button", { name: text("common.done") })).toBeDisabled();
     await working.click({ force: true });
     expect(await backend.calls("reset_vault")).toHaveLength(1);
@@ -431,12 +428,11 @@ test.describe("in the account dialog", () => {
     await backend.release();
     // the existing signed-out state: the explanation, controls re-enabled, and the way back in
     await expect(d.getByRole("alert")).toHaveText(text("appearance.needsSignIn"));
-    await expect(d.getByRole("button", { name: text("accountModal.choosePng") })).toBeDisabled();
-    await expect(d.getByRole("button", { name: text("accountModal.signOutRemove") })).toBeEnabled();
+    await expect(d.getByRole("button", { name: text("accountModal.uploadSkin") })).toHaveCount(0);
+    await expect(d.getByRole("button", { name: text("accountModal.signOutShort") })).toBeEnabled();
     await expect(d.getByRole("button", { name: text("common.done") })).toBeEnabled();
     const again = d.getByRole("button", { name: text("common.signInAgain") });
     await expect(again).toBeVisible();
-    await expect(d.getByText(text("accountModal.statusNeedsSignIn"))).toBeVisible();
     expect(await backend.calls("reset_vault")).toHaveLength(1);
     await expectPostResetState(backend);
 
@@ -481,9 +477,7 @@ test.describe("in the account dialog", () => {
     await expect(keepTrying(d)).toHaveCount(0);
     await expect(startFresh(d)).toBeEnabled();
     await expect(startFresh(d)).toBeFocused();
-    await expect(
-      d.getByRole("button", { name: text("accountModal.signOutRemove") }),
-    ).toBeDisabled();
+    await expect(d.getByRole("button", { name: text("accountModal.signOutShort") })).toBeDisabled();
     await expect(d.getByRole("button", { name: text("common.done") })).toBeDisabled();
     await page.keyboard.press("Escape");
     await stillOpen(page, d);
@@ -614,7 +608,6 @@ test.describe("in Russian", () => {
 
     await d.getByRole("button", { name: textRu("recovery.confirm") }).click();
     await expect(d.getByRole("alert")).toHaveText(textRu("appearance.needsSignIn"));
-    await expect(d.getByText(textRu("accountModal.statusNeedsSignIn"))).toBeVisible();
     await expect(d.getByRole("button", { name: textRu("common.signInAgain") })).toBeVisible();
   });
 });

@@ -18,7 +18,7 @@ export const READY_ACCOUNTS: AccountsSnapshot = {
   capabilities: { signIn: true, skin: true, cape: true },
 };
 
-export const NO_LOOK: Appearance = { skinModel: null, capes: [] };
+export const NO_LOOK: Appearance = { skinModel: null, hasCustomSkin: false, capes: [] };
 
 function cloneSnapshot(snapshot: AccountsSnapshot): AccountsSnapshot {
   return {
@@ -57,7 +57,7 @@ export function appearanceStubs() {
   return {
     appearance: vi.fn<AccountsApi["appearance"]>(() => Promise.resolve(NO_LOOK)),
     setSkin: vi.fn<AccountsApi["setSkin"]>(() => Promise.resolve(NO_LOOK)),
-    resetSkin: vi.fn<AccountsApi["resetSkin"]>(() => Promise.resolve(NO_LOOK)),
+    setSkinModel: vi.fn<NonNullable<AccountsApi["setSkinModel"]>>(() => Promise.resolve(NO_LOOK)),
     setCape: vi.fn<AccountsApi["setCape"]>(() => Promise.resolve(NO_LOOK)),
   };
 }
@@ -105,8 +105,12 @@ export function readyAccountsClient(snapshot: AccountsSnapshot = READY_ACCOUNTS)
     unlockVault: vi.fn<AccountsApi["unlockVault"]>(() => Promise.resolve()),
     ...recoveryStubs(snapshot),
     signIn: vi.fn<AccountsApi["signIn"]>(() => new Promise(() => undefined)),
+    deviceSignIn: vi.fn<AccountsApi["deviceSignIn"]>(() => new Promise(() => undefined)),
     cancelSignIn: vi.fn<AccountsApi["cancelSignIn"]>(() => Promise.resolve()),
     onSignInProgress: vi.fn<AccountsApi["onSignInProgress"]>(() =>
+      Promise.resolve(() => undefined),
+    ),
+    onDeviceSignInCode: vi.fn<AccountsApi["onDeviceSignInCode"]>(() =>
       Promise.resolve(() => undefined),
     ),
     onChanged: vi.fn<NonNullable<AccountsApi["onChanged"]>>(() => Promise.resolve(() => undefined)),

@@ -37,9 +37,13 @@ pub enum StartupMessage {
     WindowFailed,
     /// Installing an update failed and the previous launcher binary was restored.
     UpdateFailed,
+    /// Installing an update succeeded, but relaunching Clade.exe failed.
+    UpdateRelaunchFailed,
+    /// Installing an update failed and restoring the previous launcher files was incomplete.
+    UpdateRollbackIncomplete,
 }
 
-pub const ALL_MESSAGES: [StartupMessage; 8] = [
+pub const ALL_MESSAGES: [StartupMessage; 10] = [
     StartupMessage::FolderInUse,
     StartupMessage::FolderNotWritable,
     StartupMessage::CannotLocateFolder,
@@ -48,6 +52,8 @@ pub const ALL_MESSAGES: [StartupMessage; 8] = [
     StartupMessage::WebViewMissing,
     StartupMessage::WindowFailed,
     StartupMessage::UpdateFailed,
+    StartupMessage::UpdateRelaunchFailed,
+    StartupMessage::UpdateRollbackIncomplete,
 ];
 
 /// The window title of every native dialog: the formal product name, never translated.
@@ -110,6 +116,10 @@ pub fn text(id: StartupMessage, lang: Language) -> &'static str {
         (WindowFailed, Ru) => "Clade не удалось открыть окно.\n\nПопробуй запустить его снова. Если ошибка повторяется, файлы WebView2 могли повредиться.",
         (UpdateFailed, En) => "Clade couldn't finish installing the update.\n\nYour previous version and all profiles were restored. Try again or download the new archive manually.",
         (UpdateFailed, Ru) => "Clade не смог завершить установку обновления.\n\nПредыдущая версия и все профили восстановлены. Попробуй снова или скачай архив вручную.",
+        (UpdateRelaunchFailed, En) => "Clade was updated, but couldn't reopen automatically.\n\nAll profiles, worlds, and accounts are intact. Start Clade.exe from its folder manually.",
+        (UpdateRelaunchFailed, Ru) => "Clade обновлён, но не смог перезапуститься автоматически.\n\nВсе профили, миры и аккаунты сохранены. Запусти Clade.exe из его папки вручную.",
+        (UpdateRollbackIncomplete, En) => "Clade couldn't finish installing the update cleanly.\n\nYour profiles, worlds, and accounts in data and instances were untouched. Extract Clade-Launcher-Portable.zip (including Clade.exe) into this folder to repair the launcher.",
+        (UpdateRollbackIncomplete, Ru) => "Clade не смог корректно завершить установку обновления.\n\nТвои профили, миры и аккаунты в папках data и instances не затронуты. Распакуй Clade-Launcher-Portable.zip (включая Clade.exe) в эту папку, чтобы восстановить лаунчер.",
     }
 }
 
@@ -242,6 +252,30 @@ mod tests {
             text(StartupMessage::StartupFailed, En)
         );
         assert!(render(StartupMessage::FolderInUse, En, Some("x")).contains("Details: x"));
+    }
+
+    #[test]
+    fn update_failure_variants_report_rollback_vs_relaunch_truthfully() {
+        assert!(text(StartupMessage::UpdateFailed, En).contains("restored"));
+        assert!(text(StartupMessage::UpdateFailed, Ru).contains("восстановлены"));
+
+        let relaunch_en = text(StartupMessage::UpdateRelaunchFailed, En);
+        let relaunch_ru = text(StartupMessage::UpdateRelaunchFailed, Ru);
+        assert!(relaunch_en.contains("updated") && !relaunch_en.contains("restored"));
+        assert!(relaunch_ru.contains("обновлён") && !relaunch_ru.contains("восстановлены"));
+
+        let incomplete_en = text(StartupMessage::UpdateRollbackIncomplete, En);
+        let incomplete_ru = text(StartupMessage::UpdateRollbackIncomplete, Ru);
+        assert!(
+            incomplete_en.contains("data")
+                && incomplete_en.contains("instances")
+                && !incomplete_en.contains("restored")
+        );
+        assert!(
+            incomplete_ru.contains("data")
+                && incomplete_ru.contains("instances")
+                && !incomplete_ru.contains("восстановлены")
+        );
     }
 
     /// Guard: no native dialog may carry its own text. Everything goes through `StartupMessage`, so
