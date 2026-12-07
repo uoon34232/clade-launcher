@@ -414,11 +414,22 @@ pub fn suspend_hidden_window(app: &tauri::AppHandle) {
     };
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
 
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let _ = window.with_webview(|webview| {
+    let Some(hwnd_raw) = window.hwnd().ok().map(|h| h.0 as isize).filter(|&h| h != 0) else {
+        return;
+    };
+    let _ = window.with_webview(move |webview| {
+        let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+        // SAFETY: `with_webview` runs on the main UI STA thread owning `hwnd` and `controller`;
+        // re-check that the window is still hidden so a concurrent `clade-wake` `.show()` is never
+        // undone by an earlier queued suspend closure.
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) != 0 } {
+            return;
+        }
         let controller = webview.controller();
         // SAFETY: `with_webview` runs on the main UI STA thread owning the controller.
         unsafe {

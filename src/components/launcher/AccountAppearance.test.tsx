@@ -5,6 +5,7 @@ import { MAX_SKIN_BYTES, type AccountsSnapshot, type Appearance } from "@/lib/ac
 import { setLocale } from "@/lib/i18n";
 import { BackendError } from "@/lib/ipc";
 import { READY_ACCOUNTS, readyAccountsClient } from "@/test/testAccounts";
+import { testSkin } from "@/test/testSkin";
 import { AccountAppearance } from "./AccountAppearance";
 
 vi.mock("@/lib/sound/soundService", () => ({ playSound: vi.fn(() => true) }));
@@ -13,26 +14,13 @@ const CAPE = "11111111-2222-4333-8444-555555555555";
 const CAPE_2 = "22222222-3333-4444-8555-666666666666";
 const look: Appearance = {
   skinModel: "slim",
+  hasCustomSkin: false,
   capes: [{ id: CAPE, alias: "Migrator", active: false }],
 };
 
-/** The dialog holds the "restore the default skin?" question; this stands in for it. */
-function Harness(
-  props: Omit<
-    Parameters<typeof AccountAppearance>[0],
-    "confirmingReset" | "setConfirmingReset" | "setRecovering"
-  >,
-) {
-  const [confirmingReset, setConfirmingReset] = useState(false);
+function Harness(props: Omit<Parameters<typeof AccountAppearance>[0], "setRecovering">) {
   const [, setRecovering] = useState(false);
-  return (
-    <AccountAppearance
-      {...props}
-      confirmingReset={confirmingReset}
-      setConfirmingReset={setConfirmingReset}
-      setRecovering={setRecovering}
-    />
-  );
+  return <AccountAppearance {...props} setRecovering={setRecovering} />;
 }
 
 function setup(
@@ -88,11 +76,44 @@ describe("account appearance", () => {
     expect(api.setSkin).toHaveBeenCalledWith("acc", "classic", expect.any(Uint8Array));
     expect(screen.getByRole("button", { name: "Uploading…" })).toHaveProperty("disabled", true);
     choose("second.png"); // meanwhile: ignored
-    finish({ skinModel: "classic", capes: [] });
+    finish({ skinModel: "classic", hasCustomSkin: true, capes: [] });
     await waitFor(() =>
       expect(screen.getByText("No capes available for this account.")).toBeTruthy(),
     );
     expect(api.setSkin).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists skin model switches immediately when hasCustomSkin is true and reverts on error", async () => {
+    const customLook: Appearance = {
+      skinModel: "slim",
+      hasCustomSkin: true,
+      capes: [{ id: CAPE, alias: "Migrator", active: false }],
+    };
+    const setSkinModel = vi
+      .fn<NonNullable<ReturnType<typeof readyAccountsClient>["setSkinModel"]>>()
+      .mockResolvedValueOnce({ ...customLook, skinModel: "classic" })
+      .mockRejectedValueOnce(new BackendError("slow down", "rate_limited"));
+    const { api } = setup({
+      appearance: vi.fn(() => Promise.resolve(customLook)),
+      setSkinModel,
+    });
+    await screen.findByText("Migrator");
+
+    fireEvent.click(screen.getByRole("radio", { name: "Classic" }));
+    await waitFor(() => expect(api.setSkinModel).toHaveBeenCalledWith("acc", "classic"));
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "Classic" }).getAttribute("aria-checked")).toBe(
+        "true",
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "Slim" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Too many skin changes. Try again later.",
+    );
+    expect(screen.getByRole("radio", { name: "Classic" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
   });
 
   it("keeps the look and says it in words when a change is refused", async () => {
@@ -111,14 +132,17 @@ describe("account appearance", () => {
     expect(screen.getByRole("alert").textContent).toBe(
       "Sign in again to change your Minecraft appearance.",
     );
-    expect(screen.getByRole("button", { name: "Choose PNG…" })).toHaveProperty("disabled", true);
+    expect(screen.queryByRole("button", { name: "Upload skin" })).toBeNull();
+    expect(screen.queryByRole("radiogroup")).toBeNull();
   });
 
   it("speaks Russian", async () => {
     setLocale("ru");
     setup();
     expect(await screen.findByRole("button", { name: "Надеть «Migrator»" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Выбрать PNG…" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Тонкая" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "Классическая" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Загрузить скин" })).toBeTruthy();
   });
 
   it("forwards the updated accounts snapshot when Start fresh resets a locked vault", async () => {
@@ -130,12 +154,12 @@ describe("account appearance", () => {
     await waitFor(() => expect(onVaultReset).toHaveBeenCalledWith(READY_ACCOUNTS));
   });
 
-  it("rejects an oversized skin file without uploading and hides Try again", async () => {
+  it("rejects an oversized skin file with a clear 256 KB message and hides Try again", async () => {
     const { api } = setup();
     await screen.findByText("Migrator");
     choose("huge.png", MAX_SKIN_BYTES + 1);
     expect(api.setSkin).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toBe("Choose a 64×64 or 64×32 PNG skin.");
+    expect(screen.getByRole("alert").textContent).toBe("Choose a skin PNG of 256 KB or smaller.");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
@@ -201,9 +225,10 @@ describe("account appearance", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows Equipped, labels unnamed capes, and hides an active cape via Hide cape", async () => {
+  it("shows Equipped · Hide on the active cape, steps to unnamed capes, and hides an active cape", async () => {
     const activeLook: Appearance = {
       skinModel: "slim",
+      hasCustomSkin: true,
       capes: [
         { id: CAPE, alias: "Migrator", active: true },
         { id: CAPE_2, alias: null, active: false },
@@ -211,6 +236,7 @@ describe("account appearance", () => {
     };
     const hiddenLook: Appearance = {
       skinModel: "slim",
+      hasCustomSkin: true,
       capes: [
         { id: CAPE, alias: "Migrator", active: false },
         { id: CAPE_2, alias: null, active: false },
@@ -222,94 +248,22 @@ describe("account appearance", () => {
       setCape,
     });
     await screen.findByText("Migrator");
-    expect(screen.getByText("Equipped")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Equipped · Hide" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Equip Migrator" })).toBeNull();
+
+    // Step to the second cape via carousel arrow
+    fireEvent.click(screen.getByRole("button", { name: "Next cape" }));
     expect(screen.getByText("Cape 2")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Equip Cape 2" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Hide cape" }));
+    // Step back to the equipped cape and click Equipped · Hide
+    fireEvent.click(screen.getByRole("button", { name: "Previous cape" }));
+    fireEvent.click(screen.getByRole("button", { name: "Equipped · Hide" }));
     await waitFor(() => expect(api.setCape).toHaveBeenCalledWith("acc", null));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Hide cape" })).toBeNull());
-    expect(screen.queryByText("Equipped")).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Equipped · Hide" })).toBeNull(),
+    );
     expect(screen.getByRole("button", { name: "Equip Migrator" })).toBeTruthy();
-  });
-});
-
-describe("restoring the default skin", () => {
-  const restore = () => screen.getByRole("button", { name: "Restore default" });
-  const question =
-    "Restore the default skin? Your current custom skin will be removed from this Minecraft account.";
-
-  it("asks first: the first click changes nothing on the account", async () => {
-    const { api } = setup();
-    await screen.findByText("Migrator");
-    fireEvent.click(restore());
-    expect(screen.getByText(question)).toBeTruthy();
-    expect(api.resetSkin).not.toHaveBeenCalled();
-    // the other appearance actions wait for the answer
-    expect(screen.getByRole("button", { name: "Choose PNG…" })).toHaveProperty("disabled", true);
-    expect(screen.getByRole("button", { name: "Equip Migrator" })).toHaveProperty("disabled", true);
-  });
-
-  it("Keep current skin closes the question, restores focus and changes nothing", async () => {
-    const { api } = setup();
-    await screen.findByText("Migrator");
-    fireEvent.click(restore());
-    fireEvent.click(screen.getByRole("button", { name: "Keep current skin" }));
-    expect(screen.queryByText(question)).toBeNull();
-    expect(document.activeElement).toBe(restore());
-    expect(api.resetSkin).not.toHaveBeenCalled();
-    expect(screen.getByRole("radio", { name: "Slim" }).getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByRole("button", { name: "Choose PNG…" })).toHaveProperty("disabled", false);
-  });
-
-  it("only the explicit confirmation resets, once, and a second click is ignored while it runs", async () => {
-    let finish: (l: Appearance) => void = () => undefined;
-    const resetSkin = vi.fn(() => new Promise<Appearance>((r) => (finish = r)));
-    const { api } = setup({ resetSkin });
-    await screen.findByText("Migrator");
-    fireEvent.click(restore());
-    const confirm = screen.getAllByRole("button", { name: "Restore default" })[1];
-    fireEvent.click(confirm);
-    fireEvent.click(confirm);
-    expect(api.resetSkin).toHaveBeenCalledTimes(1);
-    expect(api.resetSkin).toHaveBeenCalledWith("acc");
-    expect(screen.getByRole("button", { name: "Restoring…" })).toHaveProperty("disabled", true);
-    expect(screen.getByRole("button", { name: "Keep current skin" })).toHaveProperty(
-      "disabled",
-      true,
-    );
-    finish({ skinModel: null, capes: [] });
-    await waitFor(() => expect(screen.queryByText(question)).toBeNull());
-    expect(api.resetSkin).toHaveBeenCalledTimes(1);
-  });
-
-  it("a refused reset keeps the current look and says why", async () => {
-    const resetSkin = vi.fn(() => Promise.reject(new BackendError("no", "rate_limited")));
-    setup({ resetSkin });
-    await screen.findByText("Migrator");
-    fireEvent.click(restore());
-    fireEvent.click(screen.getAllByRole("button", { name: "Restore default" })[1]);
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "Too many skin changes. Try again later.",
-    );
-    expect(screen.queryByText(question)).toBeNull();
-    expect(screen.getByRole("radio", { name: "Slim" }).getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByText("Migrator")).toBeTruthy();
-  });
-
-  it("is worded in Russian", async () => {
-    setLocale("ru");
-    const { api } = setup();
-    await screen.findByText("Migrator");
-    fireEvent.click(screen.getByRole("button", { name: "Вернуть стандартный" }));
-    expect(
-      screen.getByText(
-        "Вернуть стандартный скин? Текущий скин будет удалён с этого аккаунта Minecraft.",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Оставить текущий скин" })).toBeTruthy();
-    expect(api.resetSkin).not.toHaveBeenCalled();
   });
 
   it("disables Forgot passphrase while inline unlock is in flight or when AccountAppearance is disabled", async () => {
@@ -349,5 +303,99 @@ describe("restoring the default skin", () => {
       (await screen.findByRole<HTMLButtonElement>("button", { name: "Forgot passphrase?" }))
         .disabled,
     ).toBe(true);
+  });
+
+  it("renders the inline 3D cape carousel, spins 360 degrees on hover, rotates with LMB drag, and keeps switched capes stationary", async () => {
+    const capeTexture = testSkin(64, 32);
+    const appearance = vi.fn(() =>
+      Promise.resolve<Appearance>({
+        skinModel: "slim",
+        hasCustomSkin: true,
+        capes: [
+          {
+            id: CAPE,
+            alias: "Pan",
+            active: true,
+            texture: capeTexture,
+            textureDimensions: { width: 64, height: 32 },
+          },
+          { id: CAPE_2, alias: "Migrator", active: false },
+        ],
+      }),
+    );
+    setup({ appearance });
+    await screen.findByText("Pan");
+
+    const preview = document.querySelector<HTMLElement>("[data-cape-preview]");
+    expect(preview).not.toBeNull();
+    expect(preview?.getAttribute("aria-label")).toBe("Cape preview: Pan");
+    expect(preview?.querySelectorAll("[data-cape-face]")).toHaveLength(6);
+
+    const figure = preview!.querySelector<HTMLElement>("[data-cape-figure]")!;
+    const hitbox = preview!.querySelector<HTMLElement>("[data-cape-hitbox]")!;
+    expect(figure.getAttribute("data-spin-turns")).toBe("0");
+    expect(figure.style.transform).toContain("rotateY(16deg)");
+
+    vi.spyOn(performance, "now").mockReturnValue(1000);
+    fireEvent.mouseEnter(hitbox);
+    expect(figure.getAttribute("data-spin-turns")).toBe("1");
+    expect(figure.style.transform).toContain("rotateY(376deg)");
+
+    vi.spyOn(performance, "now").mockReturnValue(1700);
+    fireEvent.mouseEnter(hitbox);
+    expect(figure.getAttribute("data-spin-turns")).toBe("1");
+    expect(figure.style.transform).toContain("rotateY(376deg)");
+
+    fireEvent.mouseLeave(hitbox);
+    fireEvent.mouseEnter(hitbox);
+    expect(figure.getAttribute("data-spin-turns")).toBe("2");
+    expect(figure.style.transform).toContain("rotateY(736deg)");
+
+    fireEvent.click(screen.getByRole("button", { name: "Next cape" }));
+    expect(screen.getByText("Migrator")).toBeTruthy();
+    const migratorStage = document.querySelector<HTMLElement>("[data-cape-stage]")!;
+    const migratorFigure = migratorStage.querySelector<HTMLElement>("[data-cape-figure]")!;
+    expect(migratorFigure).not.toBe(figure);
+    expect(migratorFigure.getAttribute("data-spin-turns")).toBe("0");
+    expect(migratorFigure.getAttribute("data-angle-y")).toBe("16");
+    expect(migratorFigure.style.transform).toContain("rotateY(16deg)");
+
+    vi.spyOn(performance, "now").mockReturnValue(2500);
+    fireEvent.pointerDown(migratorStage, { button: 0, pointerId: 1, clientX: 100, clientY: 120 });
+    expect(migratorFigure.getAttribute("data-dragging")).toBe("true");
+
+    fireEvent.pointerMove(migratorStage, { pointerId: 1, clientX: 150, clientY: 110 });
+    expect(Number(migratorFigure.getAttribute("data-angle-y"))).toBeGreaterThan(70);
+
+    fireEvent.pointerUp(migratorStage, { pointerId: 1 });
+    expect(migratorFigure.getAttribute("data-dragging")).toBeNull();
+  });
+
+  it("computes s = 3 UV scale for a 66x51 (3x compact 22x17) cape instead of 66/64", async () => {
+    const compact3x = testSkin(66, 51);
+    const appearance = vi.fn(() =>
+      Promise.resolve<Appearance>({
+        skinModel: "classic",
+        hasCustomSkin: true,
+        capes: [
+          {
+            id: CAPE,
+            alias: "Compact3x",
+            active: true,
+            texture: compact3x,
+            textureDimensions: { width: 66, height: 51 },
+          },
+        ],
+      }),
+    );
+    setup({ appearance });
+    await screen.findByText("Compact3x");
+
+    const frontFace = document.querySelector<HTMLElement>('[data-cape-face="front"]')!;
+    expect(frontFace.style.width).toBe("60px");
+    expect(frontFace.style.height).toBe("96px");
+    const frontSvg = frontFace.querySelector("svg")!;
+    // u=1, v=1, uw=10, vh=16 with s = 66 / 22 = 3 -> viewBox="3 3 30 48"
+    expect(frontSvg.getAttribute("viewBox")).toBe("3 3 30 48");
   });
 });

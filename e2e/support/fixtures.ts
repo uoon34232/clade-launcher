@@ -11,9 +11,6 @@ export interface FixtureProfile {
   loaderVersion: string | null;
   ready: boolean;
   playtimeSeconds: number;
-  memoryMb?: number | null;
-  resolution?: { width: number; height: number } | null;
-  jvmArgs?: string[];
 }
 
 export interface FixtureAccount {
@@ -27,7 +24,8 @@ export interface FixtureAccount {
 /** What an account's (synthetic) Minecraft profile says about its look. */
 export interface FixtureAppearance {
   skinModel: "classic" | "slim" | null;
-  capes: { id: string; alias: string | null; active: boolean }[];
+  hasCustomSkin?: boolean;
+  capes: { id: string; alias: string | null; active: boolean; texture?: string | null }[];
 }
 
 export interface FixtureUiSettings {
@@ -36,7 +34,6 @@ export interface FixtureUiSettings {
   lastPhrase: string | null;
   language: "en" | "ru" | null;
   systemLocale: string | null;
-  uiMode: "simple" | "advanced";
   theme: "system" | "light" | "dark";
   reducedMotion: "system" | "on" | "off";
   transparency: "system" | "on" | "off";
@@ -142,7 +139,6 @@ export const SURVIVAL: FixtureProfile = {
   loaderVersion: null,
   ready: true,
   playtimeSeconds: 5400,
-  memoryMb: null,
 };
 export const CREATIVE: FixtureProfile = {
   id: "creative",
@@ -153,7 +149,6 @@ export const CREATIVE: FixtureProfile = {
   loaderVersion: "0.16.9",
   ready: true,
   playtimeSeconds: 1200,
-  memoryMb: null,
 };
 /** A profile that is not prepared yet: the dock offers "Set up". */
 export const FRESH: FixtureProfile = {
@@ -165,7 +160,6 @@ export const FRESH: FixtureProfile = {
   loaderVersion: null,
   ready: false,
   playtimeSeconds: 0,
-  memoryMb: null,
 };
 
 const offer = (
@@ -245,7 +239,6 @@ export const DEFAULT_CONFIG: BackendConfig = {
     // Explicit English, so the run does not depend on the machine's language.
     language: "en",
     systemLocale: "en-US",
-    uiMode: "simple",
     theme: "system",
     reducedMotion: "system",
     transparency: "system",

@@ -79,19 +79,7 @@ function setup(
       Promise.resolve(snap(profile({ id: "new", name: "Fresh" }))),
     ),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -207,19 +195,9 @@ describe("without an account that can play", () => {
     await screen.findByRole("button", { name: "Sign in to continue" });
     expect(screen.queryByRole("button", { name: "Set up" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Play" })).toBeNull();
-    // The profile is intact and still selectable; only game files are gated.
+    // ProfileDialog's "Verify files" button is disabled while !accountReady.
     fireEvent.click(button(/Profile: Survival/));
-    const verify = await screen.findByRole("menuitem", { name: "Verify files" });
-    expect(verify.hasAttribute("data-disabled")).toBe(true);
-    fireEvent.click(verify);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(api.prepare).not.toHaveBeenCalled();
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-
-    // ProfileDialog's own "Verify files" button is also disabled while !accountReady.
-    fireEvent.click(button(/Profile: Survival/));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Profile settings…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Survival" }));
     const profileDialog = await screen.findByRole("dialog");
     const dialogVerify = within(profileDialog).getByRole<HTMLButtonElement>("button", {
       name: "Verify files",
@@ -231,6 +209,9 @@ describe("without an account that can play", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     fireEvent.click(button("Sign in to continue"));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    expect(acc.signIn).not.toHaveBeenCalled();
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(acc.signIn).toHaveBeenCalledWith("a")); // the same account, not a new one
     expect(launch.launch).not.toHaveBeenCalled();
   });
@@ -284,6 +265,9 @@ describe("without an account that can play", () => {
     await screen.findByRole("button", { name: "Sign in to continue" });
     acc.signIn.mockResolvedValueOnce(accountsOf("a", account("a", "Alex")));
     fireEvent.click(button("Sign in to continue"));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    expect(acc.signIn).not.toHaveBeenCalled();
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(acc.signIn).toHaveBeenCalledWith(null));
     await waitFor(() => expect(button("Set up")).toBeTruthy());
     expect(screen.queryByRole("button", { name: "Sign in to continue" })).toBeNull();
@@ -321,7 +305,9 @@ describe("with an account that can play", () => {
     await screen.findByRole("button", { name: /Profile: Survival/ });
     await screen.findByRole("button", { name: /Account: Alex/ });
     fireEvent.click(button(/Profile: Survival/));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Verify files" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Survival" }));
+    const profileDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(profileDialog).getByRole("button", { name: "Verify files" }));
     await waitFor(() => expect(api.prepare).toHaveBeenCalled());
     expect(api.prepare.mock.calls[0]).toEqual(["survival", { verify: true }]);
   });

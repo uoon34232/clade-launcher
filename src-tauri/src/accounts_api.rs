@@ -21,7 +21,7 @@ use crate::auth::AuthState;
 use crate::coded_error::CodedError;
 use crate::ms_auth::AuthError;
 use crate::net::HttpFetcher;
-use crate::skin::SkinCache;
+use crate::skin::{CapeCache, SkinCache};
 
 /// Sent when avatars were fetched in the background: the interface lists the accounts again.
 pub const ACCOUNTS_CHANGED_EVENT: &str = "accounts-changed";
@@ -51,6 +51,8 @@ pub struct AccountsState {
     gate: Mutex<()>,
     /// The avatar cache and the client that fills it; absent in tests that do not need skins.
     skins: Option<(SkinCache, Result<HttpFetcher, String>)>,
+    /// The cape texture cache and the client that fills it; absent in tests that do not need capes.
+    capes: Option<(CapeCache, Result<HttpFetcher, String>)>,
     /// A background round of skin downloads is running.
     syncing: AtomicBool,
     /// A skin or cape change is being sent. Changes are sent one at a time and never repeated.
@@ -65,6 +67,7 @@ impl AccountsState {
             path,
             gate: Mutex::new(()),
             skins: None,
+            capes: None,
             syncing: AtomicBool::new(false),
             appearance_busy: AtomicBool::new(false),
             skin_backoff: Mutex::new(HashMap::new()),
@@ -81,6 +84,40 @@ impl AccountsState {
     pub fn with_skins(mut self, cache: SkinCache, http: Result<HttpFetcher, String>) -> Self {
         self.skins = Some((cache, http));
         self
+    }
+
+    /// Enables cape previews: official Mojang cape textures are cached in `cache` and fetched with
+    /// `http` (the global allow-list; `textures.minecraft.net`).
+    pub fn with_capes(mut self, cache: CapeCache, http: Result<HttpFetcher, String>) -> Self {
+        self.capes = Some((cache, http));
+        self
+    }
+
+    /// Downloads any uncached cape textures reported by `profile` within `budget` (best effort).
+    pub async fn sync_profile_capes(
+        &self,
+        profile: &crate::profile_service::MinecraftProfile,
+        budget: Duration,
+    ) -> bool {
+        let Some((cache, Ok(http))) = &self.capes else {
+            return false;
+        };
+        let urls: Vec<String> = profile.capes.iter().filter_map(|c| c.url.clone()).collect();
+        cache.sync_urls(http, &urls, budget).await
+    }
+
+    /// Fills in cached inline cape PNGs on an `AppearanceDto` (local cache only, never network).
+    pub fn attach_capes(
+        &self,
+        mut dto: crate::appearance_cmd::AppearanceDto,
+        profile: &crate::profile_service::MinecraftProfile,
+    ) -> crate::appearance_cmd::AppearanceDto {
+        if let Some((cache, _)) = &self.capes {
+            for (item, owned) in dto.capes.iter_mut().zip(profile.capes.iter()) {
+                item.texture = owned.url.as_deref().and_then(|u| cache.data_uri(u));
+            }
+        }
+        dto
     }
 
     fn lock_backoff(&self) -> MutexGuard<'_, HashMap<String, SkinBackoff>> {

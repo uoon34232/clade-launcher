@@ -42,8 +42,6 @@ use crate::versions::InvalidToken;
 const SCHEMA: u32 = 2;
 const MANIFEST: &str = "instance.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_JVM_ARGS: usize = 64;
-const MAX_JVM_ARG_LEN: usize = 512;
 pub const MIN_RESOLUTION_WIDTH: u32 = 320;
 pub const MAX_RESOLUTION_WIDTH: u32 = 7680;
 pub const MIN_RESOLUTION_HEIGHT: u32 = 240;
@@ -63,10 +61,6 @@ pub enum InstanceError {
     Token(#[from] InvalidToken),
     #[error("invalid instance name: {0}")]
     BadName(&'static str),
-    #[error("invalid JVM argument: {0}")]
-    BadJvmArg(&'static str),
-    #[error("invalid resolution: {0}")]
-    BadResolution(&'static str),
     #[error("instance '{0}' does not exist")]
     NotFound(String),
     #[error("instance manifest in '{dir}' claims id '{claimed}'")]
@@ -188,10 +182,11 @@ pub struct Instance {
     pub profile: Profile,
     pub setup: SetupState,
     pub java: JavaChoice,
+    #[serde(skip)]
     pub memory_mb: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub resolution: Option<Resolution>,
-    /// Untrusted user input; validated for shape here and shown to the user before launch.
+    #[serde(skip)]
     pub extra_jvm_args: Vec<String>,
     pub created_at: i64,
 }
@@ -266,12 +261,6 @@ pub struct NewInstance {
     pub profile: Profile,
     #[serde(default = "default_java")]
     pub java: JavaChoice,
-    #[serde(default)]
-    pub memory_mb: Option<u32>,
-    #[serde(default)]
-    pub resolution: Option<Resolution>,
-    #[serde(skip)]
-    pub extra_jvm_args: Vec<String>,
 }
 
 impl NewInstance {
@@ -282,9 +271,6 @@ impl NewInstance {
             minecraft: McVersion::new(minecraft)?,
             profile: Profile::Vanilla,
             java: JavaChoice::Auto,
-            memory_mb: None,
-            resolution: None,
-            extra_jvm_args: Vec::new(),
         })
     }
 
@@ -303,9 +289,6 @@ impl NewInstance {
                 loader_version,
             },
             java: JavaChoice::Auto,
-            memory_mb: None,
-            resolution: None,
-            extra_jvm_args: Vec::new(),
         })
     }
 }
@@ -381,184 +364,12 @@ fn validate_name(name: &str) -> Result<String, InstanceError> {
     Ok(n.to_owned())
 }
 
-const FORBIDDEN_JVM_PREFIXES: &[&str] = &[
-    "-javaagent",
-    "-agentlib",
-    "-agentpath",
-    "-xrun",
-    "-jar",
-    "-cp",
-    "-classpath",
-    "--class-path",
-    "-p",
-    "--module-path",
-    "--upgrade-module-path",
-    "--patch-module",
-    "-xbootclasspath",
-    "-xx:onerror",
-    "-xx:onoutofmemoryerror",
-    "-xx:errorfile",
-    "-xx:heapdumppath",
-    "-xx:logfile",
-    "-xx:sharedarchivefile",
-    "-xx:archiveclassesatexit",
-    "-xx:flags",
-    "-xx:maxheapsize",
-    "-xx:initialheapsize",
-    "-xx:startflightrecording",
-    "-xx:flightrecorderoptions",
-    "-xx:dumploadedclasslist",
-    "-xx:compilecommandfile",
-    "-xx:sharedarchiveconfigfile",
-    "-xx:perfdatasavefile",
-    "-xx:replaydatafile",
-    "-duser.home",
-    "-duser.dir",
-    "-djava.io.tmpdir",
-    "-djava.library.path",
-    "-djava.class.path",
-    "-djdk.module.path",
-    "-dlog4j.configurationfile",
-    "-dlog4j2.formatmsgnolookups",
-    "-xmx",
-    "-xms",
-    "-xx:maxram",
-    "-xx:initialram",
-];
-
-const FORBIDDEN_XX_OPTS: &[&str] = &[
-    "onerror",
-    "onoutofmemoryerror",
-    "errorfile",
-    "heapdumppath",
-    "logfile",
-    "sharedarchivefile",
-    "archiveclassesatexit",
-    "flags",
-    "maxheapsize",
-    "initialheapsize",
-    "startflightrecording",
-    "flightrecorderoptions",
-    "dumploadedclasslist",
-    "compilecommandfile",
-    "sharedarchiveconfigfile",
-    "perfdatasavefile",
-    "replaydatafile",
-];
-
-fn is_allowed_jvm_arg(a: &str) -> bool {
-    if let Some(rest) = a
-        .strip_prefix("-XX:+")
-        .or_else(|| a.strip_prefix("-XX:-"))
-        .or_else(|| a.strip_prefix("-XX:"))
-    {
-        let (opt, val) = match rest.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (rest, None),
-        };
-        if opt.is_empty()
-            || !opt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || val.is_some_and(str::is_empty)
-        {
-            return false;
-        }
-        let opt_lower = opt.to_ascii_lowercase();
-        return !FORBIDDEN_XX_OPTS.contains(&opt_lower.as_str())
-            && !opt_lower.starts_with("maxram")
-            && !opt_lower.starts_with("initialram");
-    }
-    if let Some(rest) = a.strip_prefix("-Xss").or_else(|| a.strip_prefix("-Xmn")) {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric());
-    }
-    if let Some(rest) = a.strip_prefix("-D") {
-        let key = rest.split_once('=').map_or(rest, |(k, _)| k);
-        return !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    }
-    if matches!(a, "-ea" | "-da" | "-esa" | "-dsa") {
-        return true;
-    }
-    if let Some(rest) = a
-        .strip_prefix("--add-opens=")
-        .or_else(|| a.strip_prefix("--add-exports="))
-        .or_else(|| a.strip_prefix("--enable-native-access="))
-    {
-        return !rest.is_empty();
-    }
-    false
-}
-
-fn validate_jvm_args(args: &[String]) -> Result<(), InstanceError> {
-    if args.len() > MAX_JVM_ARGS {
-        return Err(InstanceError::BadJvmArg("too many arguments"));
-    }
-    for a in args {
-        if a.is_empty()
-            || a.len() > MAX_JVM_ARG_LEN
-            || a.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(InstanceError::BadJvmArg(
-                "empty, too long, or contains whitespace or control characters",
-            ));
-        }
-        if !a.starts_with('-') {
-            return Err(InstanceError::BadJvmArg("must start with '-'"));
-        }
-        let lower = a.to_ascii_lowercase();
-        if FORBIDDEN_JVM_PREFIXES.iter().any(|p| lower.starts_with(p)) || !is_allowed_jvm_arg(a) {
-            return Err(InstanceError::BadJvmArg(
-                "flag is not in the safe JVM allowlist",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_resolution(resolution: Option<Resolution>) -> Result<(), InstanceError> {
-    if let Some(r) = resolution {
-        if !(MIN_RESOLUTION_WIDTH..=MAX_RESOLUTION_WIDTH).contains(&r.width)
-            || !(MIN_RESOLUTION_HEIGHT..=MAX_RESOLUTION_HEIGHT).contains(&r.height)
-        {
-            return Err(InstanceError::BadResolution(
-                "dimensions outside the allowed window range",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn map_link_err(e: io::Error) -> InstanceError {
     if e.to_string().contains("link") {
         InstanceError::Link(e.to_string())
     } else {
         InstanceError::Io(e)
     }
-}
-
-/// Recursively copies regular files and directories from `src` into `dst`, refusing to follow any
-/// symbolic link or NTFS junction so a profile duplication never escapes its sandbox.
-fn copy_dir_no_links(src: &Path, dst: &Path) -> Result<(), InstanceError> {
-    if is_link(src)? {
-        return Err(InstanceError::Link(src.display().to_string()));
-    }
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        if is_link(&path)? {
-            return Err(InstanceError::Link(path.display().to_string()));
-        }
-        let target = dst.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            copy_dir_no_links(&path, &target)?;
-        } else if ft.is_file() {
-            fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// A profile and its setup state must agree: Vanilla never has a loader, Modded always does
@@ -646,7 +457,6 @@ impl<'a> InstanceStore<'a> {
     /// and the loader is the later pipeline's job; it ends with [`InstanceStore::mark_ready`].
     pub fn create(&self, new: NewInstance, now: i64) -> Result<Instance, InstanceError> {
         let name = validate_name(&new.name)?;
-        validate_jvm_args(&new.extra_jvm_args)?;
         reject_links_between(self.root.path(), &self.root.instances_dir()).map_err(map_link_err)?;
         fs::create_dir_all(self.root.instances_dir())?;
         reject_links_between(self.root.path(), &self.root.instances_dir()).map_err(map_link_err)?;
@@ -705,12 +515,11 @@ impl<'a> InstanceStore<'a> {
                 profile: new.profile,
                 setup: SetupState::Pending,
                 java: new.java,
-                memory_mb: new.memory_mb,
-                resolution: new.resolution,
-                extra_jvm_args: new.extra_jvm_args,
+                memory_mb: None,
+                resolution: None,
+                extra_jvm_args: Vec::new(),
                 created_at: now,
             };
-            validate_resolution(instance.resolution)?;
             atomic_write(
                 &dirs.manifest_file(),
                 &serde_json::to_vec_pretty(&instance)?,
@@ -766,8 +575,6 @@ impl<'a> InstanceStore<'a> {
             });
         }
         inst.name = validate_name(&inst.name)?;
-        validate_jvm_args(&inst.extra_jvm_args)?;
-        validate_resolution(inst.resolution)?;
         validate_consistency(&inst)?;
         Ok(inst)
     }
@@ -805,54 +612,6 @@ impl<'a> InstanceStore<'a> {
     pub fn rename(&self, id: &InstanceId, new_name: &str) -> Result<Instance, InstanceError> {
         let mut inst = self.get(id)?;
         inst.name = validate_name(new_name)?;
-        atomic_write(
-            &self.dirs(id).manifest_file(),
-            &serde_json::to_vec_pretty(&inst)?,
-        )?;
-        Ok(inst)
-    }
-
-    /// Sets or clears (`None` = follow global/automatic policy) the profile's own memory override
-    /// in MiB, persisted atomically to `instance.json`.
-    pub fn set_memory(
-        &self,
-        id: &InstanceId,
-        memory_mb: Option<u32>,
-    ) -> Result<Instance, InstanceError> {
-        let mut inst = self.get(id)?;
-        inst.memory_mb = memory_mb;
-        atomic_write(
-            &self.dirs(id).manifest_file(),
-            &serde_json::to_vec_pretty(&inst)?,
-        )?;
-        Ok(inst)
-    }
-
-    /// Sets or clears (`None` = game default) the profile's initial game window resolution.
-    pub fn set_resolution(
-        &self,
-        id: &InstanceId,
-        resolution: Option<Resolution>,
-    ) -> Result<Instance, InstanceError> {
-        validate_resolution(resolution)?;
-        let mut inst = self.get(id)?;
-        inst.resolution = resolution;
-        atomic_write(
-            &self.dirs(id).manifest_file(),
-            &serde_json::to_vec_pretty(&inst)?,
-        )?;
-        Ok(inst)
-    }
-
-    /// Updates the profile's validated extra JVM flags (`vec![]` clears them).
-    pub fn set_jvm_args(
-        &self,
-        id: &InstanceId,
-        args: Vec<String>,
-    ) -> Result<Instance, InstanceError> {
-        validate_jvm_args(&args)?;
-        let mut inst = self.get(id)?;
-        inst.extra_jvm_args = args;
         atomic_write(
             &self.dirs(id).manifest_file(),
             &serde_json::to_vec_pretty(&inst)?,
@@ -918,86 +677,6 @@ impl<'a> InstanceStore<'a> {
         let _ = remove_dir_all_with_retry(&dirs.natives_dir());
         atomic_write(&dirs.manifest_file(), &serde_json::to_vec_pretty(&inst)?)?;
         Ok(inst)
-    }
-
-    /// Creates a new isolated profile cloned from `source_id` under `new_name`: copies `game/`
-    /// (worlds, options, mods, configs, resource packs, shaders) while rejecting any link, keeps
-    /// `setup` (`Ready` stays `Ready` because game binaries, libraries, assets and Java live in
-    /// shared immutable stores), starts playtime fresh at zero, and cleans up completely on error.
-    pub fn duplicate(
-        &self,
-        source_id: &InstanceId,
-        new_name: &str,
-        now: i64,
-    ) -> Result<Instance, InstanceError> {
-        let name = validate_name(new_name)?;
-        let source_dirs = self.dirs(source_id);
-        reject_links_between(self.root.path(), source_dirs.root()).map_err(map_link_err)?;
-        if is_link(source_dirs.root())? {
-            return Err(InstanceError::Link(
-                source_dirs.root().display().to_string(),
-            ));
-        }
-        let source = self.get(source_id)?;
-        fs::create_dir_all(self.root.instances_dir())?;
-
-        let base = slugify(&name);
-        let mut n = 1u32;
-        let (id, dirs) = loop {
-            let candidate = if n == 1 {
-                base.clone()
-            } else {
-                InstanceId::new(&format!("{}-{n}", base.as_str()))?
-            };
-            let dirs = self.dirs(&candidate);
-            match fs::create_dir(dirs.root()) {
-                Ok(()) => break (candidate, dirs),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if self.get(&candidate).is_err() {
-                        return Err(InstanceError::Io(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "profile folder '{candidate}' already exists and could not be read"
-                            ),
-                        )));
-                    }
-                    n += 1;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-
-        let result = (|| {
-            let src_game = source_dirs.game_dir();
-            if src_game.exists() {
-                copy_dir_no_links(&src_game, &dirs.game_dir())?;
-            } else {
-                fs::create_dir_all(dirs.game_dir())?;
-            }
-            let instance = Instance {
-                schema: SCHEMA,
-                id,
-                name,
-                minecraft: source.minecraft,
-                profile: source.profile,
-                setup: source.setup,
-                java: source.java,
-                memory_mb: source.memory_mb,
-                resolution: source.resolution,
-                extra_jvm_args: source.extra_jvm_args,
-                created_at: now,
-            };
-            validate_consistency(&instance)?;
-            atomic_write(
-                &dirs.manifest_file(),
-                &serde_json::to_vec_pretty(&instance)?,
-            )?;
-            Ok::<_, InstanceError>(instance)
-        })();
-        if result.is_err() {
-            let _ = remove_dir_all_with_retry(dirs.root());
-        }
-        result
     }
 
     /// Takes one profile out of Clade without deleting any user content: its whole folder is
@@ -1070,8 +749,6 @@ impl<'a> InstanceStore<'a> {
             return Err(InstanceError::TooNew(inst.schema));
         }
         inst.name = validate_name(&inst.name)?;
-        validate_jvm_args(&inst.extra_jvm_args)?;
-        validate_resolution(inst.resolution)?;
         validate_consistency(&inst)?;
         Ok(inst)
     }
@@ -1635,12 +1312,6 @@ mod tests {
     fn untrusted_fields_are_validated_and_failures_leave_nothing_behind() {
         let (_d, root) = setup();
         let store = InstanceStore::new(&root);
-        let mut bad = fabric("x");
-        bad.extra_jvm_args = vec!["-Dok=1\n-Devil=1".into()];
-        assert!(matches!(
-            store.create(bad, 1),
-            Err(InstanceError::BadJvmArg(_))
-        ));
         assert!(matches!(
             store.create(NewInstance::vanilla("   ", "1.21.4").unwrap(), 1),
             Err(InstanceError::BadName(_))
@@ -1654,112 +1325,72 @@ mod tests {
     }
 
     #[test]
-    fn new_instance_deserialization_skips_extra_jvm_args() {
-        let parsed: NewInstance = serde_json::from_str(
+    fn legacy_manifests_with_removed_override_fields_still_deserialize_cleanly() {
+        let parsed_req: NewInstance = serde_json::from_str(
             r#"{
                 "name": "Clean",
                 "minecraft": "1.21.4",
                 "profile": { "type": "vanilla" },
+                "memory_mb": 4096,
+                "resolution": { "width": 1280, "height": 720 },
+                "jvm_args": ["-Xmx8G"],
                 "extra_jvm_args": ["-javaagent:evil.jar", "-Xmx99G", "-Dmy.flag=1"]
             }"#,
         )
         .unwrap();
+        assert_eq!(parsed_req.name, "Clean");
+        assert_eq!(parsed_req.minecraft.as_str(), "1.21.4");
+
+        let (_d, root) = setup();
+        let store = InstanceStore::new(&root);
+        let inst = store
+            .create(NewInstance::vanilla("Legacy", "1.21.4").unwrap(), 10)
+            .unwrap();
+        let manifest_path = store.dirs(&inst.id).manifest_file();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        raw["memory_mb"] = serde_json::json!(6144);
+        raw["resolution"] = serde_json::json!({ "width": 1600, "height": 900 });
+        raw["jvm_args"] = serde_json::json!(["-Xmx12G", "-XX:+UseG1GC"]);
+        raw["extra_jvm_args"] = serde_json::json!(["-Xmx12G", "-Dfml.readTimeout=90"]);
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let loaded = store.get(&inst.id).unwrap();
+        assert_eq!(loaded.name, "Legacy");
+        assert_eq!(loaded.memory_mb, None);
+        assert_eq!(loaded.resolution, None);
+        assert!(loaded.extra_jvm_args.is_empty());
+
+        let listing = store.list().unwrap();
         assert!(
-            parsed.extra_jvm_args.is_empty(),
-            "frontend IPC JSON must never inject extra_jvm_args"
+            listing.problems.is_empty(),
+            "legacy override fields must never mark a profile unreadable: {:?}",
+            listing.problems
         );
-    }
+        assert_eq!(listing.instances.len(), 1);
 
-    #[test]
-    fn jvm_arg_allowlist_accepts_safe_flags_and_rejects_every_dangerous_flag() {
-        let allowed = vec![
-            "-XX:+UseG1GC".to_owned(),
-            "-XX:-DisableExplicitGC".to_owned(),
-            "-XX:MaxGCPauseMillis=50".to_owned(),
-            "-XX:G1NewSizePercent=20".to_owned(),
-            "-Xss1M".to_owned(),
-            "-Xmn512M".to_owned(),
-            "-Dfml.readTimeout=90".to_owned(),
-            "-Dmy_prop-1.ok=true".to_owned(),
-            "-ea".to_owned(),
-            "-da".to_owned(),
-            "-esa".to_owned(),
-            "-dsa".to_owned(),
-            "--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned(),
-            "--add-exports=java.base/sun.security.util=ALL-UNNAMED".to_owned(),
-            "--enable-native-access=ALL-UNNAMED".to_owned(),
-        ];
-        assert!(validate_jvm_args(&allowed).is_ok());
+        // Retiring and restoring a legacy manifest also succeeds cleanly and strips dead fields on rewrite.
+        let retired_path = store.retire(&inst.id).unwrap();
+        let folder = retired_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let retained = store.list_retained().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].instance.memory_mb, None);
+        assert_eq!(retained[0].instance.resolution, None);
+        assert!(retained[0].instance.extra_jvm_args.is_empty());
 
-        for forbidden in [
-            "",
-            "MainClass",
-            "@argfile.txt",
-            "-Dfoo=bar baz",
-            "-Dfoo=1\t2",
-            "-Dfoo=1\0",
-            "-Dfoo=1\n-Dbar=2",
-            "-JavaAgent:agent.jar",
-            "-agentlib:jdwp=transport=dt_socket",
-            "-agentpath:evil.dll",
-            "-Xrunjdwp:transport=dt_socket",
-            "-jar",
-            "-cp",
-            "-classpath",
-            "--class-path=evil.jar",
-            "-p",
-            "--module-path=mods",
-            "--upgrade-module-path=mods",
-            "--patch-module=java.base=evil.jar",
-            "-Xbootclasspath/a:evil.jar",
-            "-XX:OnError=calc",
-            "-XX:+OnError",
-            "-XX:OnOutOfMemoryError=calc",
-            "-XX:ErrorFile=hs_err.log",
-            "-XX:HeapDumpPath=dump.hprof",
-            "-XX:LogFile=jvm.log",
-            "-XX:SharedArchiveFile=app.jsa",
-            "-XX:ArchiveClassesAtExit=app.jsa",
-            "-Duser.home=elsewhere",
-            "-DUSER.DIR=elsewhere",
-            "-Djava.io.tmpdir=elsewhere",
-            "-Djava.library.path=elsewhere",
-            "-Djava.class.path=elsewhere",
-            "-Djdk.module.path=elsewhere",
-            "-Dlog4j.configurationFile=http://evil/x.xml",
-            "-Dlog4j2.formatMsgNoLookups=false",
-            "-Xmx8G",
-            "-Xms2G",
-            "-XX:MaxRAM=16G",
-            "-XX:MaxRAMPercentage=90",
-            "-XX:InitialRAMPercentage=50",
-            "-XX:Bad-Flag=1",
-            "-XX:EmptyVal=",
-            "-Xss",
-            "-D=1",
-            "-Dbad/key=1",
-            "--add-opens=",
-            "--unknown-flag=1",
-        ] {
-            assert!(
-                matches!(
-                    validate_jvm_args(&[forbidden.to_owned()]),
-                    Err(InstanceError::BadJvmArg(_))
-                ),
-                "{forbidden:?} should be rejected"
-            );
-        }
-
-        let too_long = format!("-Dlong={}", "a".repeat(MAX_JVM_ARG_LEN));
-        assert!(matches!(
-            validate_jvm_args(&[too_long]),
-            Err(InstanceError::BadJvmArg(_))
-        ));
-        let too_many: Vec<String> = (0..=MAX_JVM_ARGS).map(|i| format!("-Darg{i}=1")).collect();
-        assert!(matches!(
-            validate_jvm_args(&too_many),
-            Err(InstanceError::BadJvmArg(_))
-        ));
+        let restored = store.restore(&folder, "Legacy Restored").unwrap();
+        assert_eq!(restored.name, "Legacy Restored");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.dirs(&restored.id).manifest_file()).unwrap())
+                .unwrap();
+        assert!(rewritten.get("memory_mb").is_none());
+        assert!(rewritten.get("resolution").is_none());
+        assert!(rewritten.get("extra_jvm_args").is_none());
     }
 
     #[test]
@@ -1832,57 +1463,6 @@ mod tests {
             .join("not-ours")
             .join("precious.txt")
             .exists());
-    }
-
-    #[test]
-    fn set_memory_sets_and_clears_override_atomically() {
-        let (_d, root) = setup();
-        let store = InstanceStore::new(&root);
-        let created = store.create(fabric("Modded Profile"), 42).unwrap();
-        let initial = store
-            .mark_ready(
-                &created.id,
-                vid("fabric-loader-0.19.5-1.21.4"),
-                Some(lv("0.19.5")),
-            )
-            .unwrap();
-        assert_eq!(initial.memory_mb, None);
-
-        let updated = store.set_memory(&initial.id, Some(4096)).unwrap();
-        assert_eq!(updated.memory_mb, Some(4096));
-
-        let reloaded = store.get(&initial.id).unwrap();
-        assert_eq!(reloaded, updated);
-        assert_eq!(reloaded.memory_mb, Some(4096));
-        assert_eq!(reloaded.name, initial.name);
-        assert_eq!(reloaded.minecraft, initial.minecraft);
-        assert_eq!(reloaded.profile, initial.profile);
-        assert_eq!(reloaded.setup, initial.setup);
-
-        let mut entries: Vec<String> = fs::read_dir(store.dirs(&initial.id).root())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        entries.sort();
-        assert!(!entries.iter().any(|name| name.contains(".tmp")));
-        assert_eq!(entries, ["game", "instance.json"]);
-
-        let cleared = store.set_memory(&initial.id, None).unwrap();
-        assert_eq!(cleared.memory_mb, None);
-        let reloaded_cleared = store.get(&initial.id).unwrap();
-        assert_eq!(reloaded_cleared.memory_mb, None);
-        assert_eq!(reloaded_cleared, initial);
-    }
-
-    #[test]
-    fn set_memory_returns_not_found_for_missing_instance() {
-        let (_d, root) = setup();
-        let store = InstanceStore::new(&root);
-        let missing = InstanceId::new("missing").unwrap();
-
-        let err = store.set_memory(&missing, Some(4096)).unwrap_err();
-        assert!(matches!(err, InstanceError::NotFound(ref id) if id == "missing"));
-        assert!(!root.instances_dir().join("missing").exists());
     }
 
     #[test]
@@ -1969,133 +1549,6 @@ mod tests {
         assert_eq!(modded_updated.minecraft.as_str(), "1.21.4");
         assert_eq!(modded_updated.loader(), Some(LoaderKind::Fabric));
         assert_eq!(modded_updated.setup, SetupState::Pending);
-    }
-
-    #[test]
-    fn duplicate_clones_game_tree_preserves_ready_and_skips_natives_and_playtime() {
-        let (_d, root) = setup();
-        let store = InstanceStore::new(&root);
-
-        let src = store
-            .create(NewInstance::vanilla("Survival", "1.21.4").unwrap(), 200)
-            .unwrap();
-        store.set_memory(&src.id, Some(4096)).unwrap();
-        store
-            .mark_ready(&src.id, VersionId::new("1.21.4").unwrap(), None)
-            .unwrap();
-
-        let src_dirs = store.dirs(&src.id);
-        fs::create_dir_all(src_dirs.saves_dir().join("Home")).unwrap();
-        fs::write(
-            src_dirs.saves_dir().join("Home").join("level.dat"),
-            b"seed-42",
-        )
-        .unwrap();
-        fs::write(src_dirs.game_dir().join("options.txt"), b"fov:1.0").unwrap();
-        fs::create_dir_all(src_dirs.natives_dir()).unwrap();
-        fs::write(src_dirs.natives_dir().join("lwjgl.dll"), b"dll").unwrap();
-        fs::write(src_dirs.playtime_file(), b"{\"total_seconds\":900}").unwrap();
-
-        let copy = store.duplicate(&src.id, "Survival (2)", 210).unwrap();
-        assert_eq!(copy.id.as_str(), "survival-2");
-        assert_eq!(copy.name, "Survival (2)");
-        assert_eq!(copy.minecraft.as_str(), "1.21.4");
-        assert!(copy.is_ready());
-        assert_eq!(copy.memory_mb, Some(4096));
-
-        let copy_dirs = store.dirs(&copy.id);
-        assert_eq!(
-            fs::read(copy_dirs.saves_dir().join("Home").join("level.dat")).unwrap(),
-            b"seed-42"
-        );
-        assert_eq!(
-            fs::read(copy_dirs.game_dir().join("options.txt")).unwrap(),
-            b"fov:1.0"
-        );
-        assert!(!copy_dirs.natives_dir().exists());
-        assert!(!copy_dirs.playtime_file().exists());
-    }
-
-    #[test]
-    fn set_resolution_and_jvm_args_validate_persist_and_reject_unsafe_inputs() {
-        let (_d, root) = setup();
-        let store = InstanceStore::new(&root);
-        let inst = store
-            .create(NewInstance::vanilla("Bench", "1.21.4").unwrap(), 300)
-            .unwrap();
-        assert_eq!(inst.resolution, None);
-        assert!(inst.extra_jvm_args.is_empty());
-
-        let updated = store
-            .set_resolution(
-                &inst.id,
-                Some(Resolution {
-                    width: 1280,
-                    height: 720,
-                }),
-            )
-            .unwrap();
-        assert_eq!(
-            updated.resolution,
-            Some(Resolution {
-                width: 1280,
-                height: 720
-            })
-        );
-        assert!(matches!(
-            store.set_resolution(
-                &inst.id,
-                Some(Resolution {
-                    width: 100,
-                    height: 720
-                })
-            ),
-            Err(InstanceError::BadResolution(_))
-        ));
-        assert_eq!(
-            store.set_resolution(&inst.id, None).unwrap().resolution,
-            None
-        );
-
-        let with_jvm = store
-            .set_jvm_args(
-                &inst.id,
-                vec![
-                    "-XX:+UseStringDeduplication".into(),
-                    "-Dfml.readTimeout=120".into(),
-                ],
-            )
-            .unwrap();
-        assert_eq!(with_jvm.extra_jvm_args.len(), 2);
-        for forbidden in [
-            "-Xmx4G",
-            "-javaagent:evil.jar",
-            "-cp",
-            "plain",
-            "-XX:Flags=evil.flags",
-            "-XX:MaxHeapSize=8G",
-            "-XX:InitialHeapSize=4G",
-            "-XX:StartFlightRecording=filename=evil.jfr",
-            "-XX:FlightRecorderOptions=repository=evil",
-            "-XX:DumpLoadedClassList=evil.lst",
-            "-XX:CompileCommandFile=evil.cmd",
-            "-XX:SharedArchiveConfigFile=evil.txt",
-            "-XX:PerfDataSaveFile=evil.perf",
-            "-XX:ReplayDataFile=evil.replay",
-        ] {
-            assert!(
-                matches!(
-                    store.set_jvm_args(&inst.id, vec![forbidden.into()]),
-                    Err(InstanceError::BadJvmArg(_))
-                ),
-                "{forbidden}"
-            );
-        }
-        assert!(store
-            .set_jvm_args(&inst.id, vec![])
-            .unwrap()
-            .extra_jvm_args
-            .is_empty());
     }
 
     #[test]

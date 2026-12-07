@@ -1,8 +1,8 @@
 //! Read-only facts about the machine that launching, preparing, and portable WebView2 setup need:
 //! how much RAM there is (to pick the game's memory), how much free disk space and whether
-//! persistent ACLs exist on the Clade folder's drive, and whether the kernel is Windows 10.
-//! Nothing here reads the environment or the registry directly and nothing is stored. Two Windows
-//! display preferences (transparency effects, High Contrast) are read through their OS APIs.
+//! persistent ACLs exist on the Clade folder's drive, and the kernel build version. Nothing here
+//! reads the environment or the registry directly and nothing is stored. Windows High Contrast is
+//! read through its OS API.
 
 use std::path::Path;
 
@@ -55,31 +55,6 @@ pub fn system_locale() -> Option<String> {
     }
 }
 
-/// The Windows "Transparency effects" preference, read through the documented
-/// `UISettings.AdvancedEffectsEnabled` property (read-only; nothing is written anywhere). `None`
-/// where it cannot be read.
-pub fn transparency_effects_enabled() -> Option<bool> {
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    use windows::UI::ViewManagement::UISettings;
-    // WinRT needs an initialised thread; a short-lived one keeps this independent of the caller's.
-    std::thread::Builder::new()
-        .name("transparency-probe".into())
-        .spawn(|| {
-            // SAFETY: paired with the RoUninitialize below on the same thread.
-            unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
-            let value = UISettings::new()
-                .and_then(|u| u.AdvancedEffectsEnabled())
-                .ok();
-            // SAFETY: balances the successful RoInitialize above.
-            unsafe { RoUninitialize() };
-            value
-        })
-        .ok()?
-        .join()
-        .ok()
-        .flatten()
-}
-
 /// Whether Windows High Contrast is on (glass is never used then).
 pub fn high_contrast() -> bool {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -103,9 +78,11 @@ const fn is_windows_10_version(major: u32, build: u32) -> bool {
     major == 10 && build < 22000
 }
 
-/// True when the host OS is Windows 10 (`dwMajorVersion == 10 && dwBuildNumber < 22000`), queried
-/// directly via `ntdll!RtlGetVersion` so compatibility manifests cannot mask the kernel build.
-pub fn is_windows_10() -> bool {
+const fn supports_system_backdrop_version(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 22621)
+}
+
+fn os_version_numbers() -> Option<(u32, u32)> {
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     #[link(name = "ntdll")]
     extern "system" {
@@ -117,10 +94,25 @@ pub fn is_windows_10() -> bool {
         let mut info: OSVERSIONINFOW = std::mem::zeroed();
         info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
         if RtlGetVersion(&mut info) != 0 {
-            return false;
+            return None;
         }
-        is_windows_10_version(info.dwMajorVersion, info.dwBuildNumber)
+        Some((info.dwMajorVersion, info.dwBuildNumber))
     }
+}
+
+/// True when the host OS is Windows 10 (`dwMajorVersion == 10 && dwBuildNumber < 22000`), queried
+/// directly via `ntdll!RtlGetVersion` so compatibility manifests cannot mask the kernel build.
+pub fn is_windows_10() -> bool {
+    os_version_numbers().is_some_and(|(major, build)| is_windows_10_version(major, build))
+}
+
+/// True when the host OS supports `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2 build 22621+).
+pub fn supports_system_backdrop() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        os_version_numbers()
+            .is_some_and(|(major, build)| supports_system_backdrop_version(major, build))
+    })
 }
 
 pub(crate) fn to_verbatim_win32(path: &Path) -> std::path::PathBuf {
@@ -496,7 +488,17 @@ mod tests {
         assert!(!is_windows_10_version(10, 22631));
         assert!(!is_windows_10_version(10, 26100));
         assert!(!is_windows_10_version(6, 9600));
+
+        assert!(!supports_system_backdrop_version(6, 9600));
+        assert!(!supports_system_backdrop_version(10, 19045));
+        assert!(!supports_system_backdrop_version(10, 22000)); // Win11 21H2 lacks DWMWA_SYSTEMBACKDROP_TYPE
+        assert!(!supports_system_backdrop_version(10, 22620));
+        assert!(supports_system_backdrop_version(10, 22621)); // Win11 22H2+
+        assert!(supports_system_backdrop_version(10, 26100));
+        assert!(supports_system_backdrop_version(11, 0));
+
         let _ = is_windows_10();
+        let _ = supports_system_backdrop();
     }
 
     #[test]

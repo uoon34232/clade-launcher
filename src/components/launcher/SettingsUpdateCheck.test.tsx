@@ -28,7 +28,7 @@ function deferred<T>() {
 }
 
 function updateStatusText(): string {
-  // SupportSection is first and the update footer is the second pre-mounted role="status" live region.
+  // The update card on the summary page is the last pre-mounted role="status" live region.
   const statuses = screen.queryAllByRole("status");
   return statuses[statuses.length - 1]?.textContent ?? "";
 }
@@ -77,8 +77,7 @@ describe("Manual update check in Settings", () => {
     expect(checkingBtn.disabled).toBe(true);
 
     check.resolve({ status: "up_to_date", currentVersion: "v0.1.0", latestVersion: "v0.1.0" });
-    await waitFor(() => expect(updateStatusText()).toBe("Up to date"));
-    expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Up to date" })).toBeTruthy());
   });
 
   it("shows the newer release tag and opens the canonical release page via Rust", async () => {
@@ -162,7 +161,7 @@ describe("Manual update check in Settings", () => {
       emitProgress?.({ stage: "downloading", version: "v0.2.0", bytesDone: 100, bytesTotal: 200 }),
     );
     await waitFor(() => expect(screen.getByText("Downloading… 50%")).toBeTruthy());
-    expect(updateStatusText()).toBe("Downloading…");
+    expect(updateStatusText()).toBe("Downloading… 50%");
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
     // While updating, Done is disabled and dialog stays locked.
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(true);
@@ -458,7 +457,7 @@ describe("Manual update check in Settings", () => {
       expect(screen.getByRole("alert").textContent).toBe(t("error.settings.update_verify_failed")),
     );
     expect(screen.queryByRole("button", { name: "Restart to update" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
   });
 
   it("surfaces openReleasePage failures and resets cancellingUpdate when cancelUpdate rejects", async () => {
@@ -480,7 +479,7 @@ describe("Manual update check in Settings", () => {
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toBe(t("error.settings.browser_unavailable")),
     );
-    expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
 
     cleanup();
     let cancelCalls = 0;
@@ -599,7 +598,7 @@ describe("Manual update check in Settings", () => {
     expect(screen.queryByRole("alert")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
-    await waitFor(() => expect(updateStatusText()).toBe("Up to date"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Up to date" })).toBeTruthy());
     expect(staleSupport.checkForUpdates).toHaveBeenCalledTimes(2);
   });
 
@@ -642,23 +641,25 @@ describe("Manual update check in Settings", () => {
       expect(screen.getByRole("alert").textContent).toBe("Нет сети. Повтори попытку."),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проверить обновления" }));
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toBe("Слишком часто. Попробуй позже."),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
-    await waitFor(() => expect(updateStatusText()).toBe("Обновлений нет"));
+    fireEvent.click(screen.getByRole("button", { name: "Проверить обновления" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Обновлений нет" })).toBeTruthy(),
+    );
 
     act(() => setLocale("en"));
-    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Up to date" }));
     await waitFor(() => expect(updateStatusText()).toBe("v0.2.0 available"));
     expect(screen.getByRole("button", { name: "Open release" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
     expect(support.installUpdate).not.toHaveBeenCalled();
   });
 
-  it("keeps both status live regions pre-mounted and hands focus cleanly across install and apply transitions", async () => {
+  it("mounts the update status live region when active and hands focus cleanly across install and apply transitions", async () => {
     let resolveInstall!: (p: UpdateProgress) => void;
     let rejectApply!: (e: unknown) => void;
     const installUpdate = vi.fn(
@@ -692,13 +693,13 @@ describe("Manual update check in Settings", () => {
     );
 
     render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-    expect(screen.getAllByRole("status")).toHaveLength(2);
+    expect(screen.queryAllByRole("status")).toHaveLength(0);
 
     const checkBtn = screen.getByRole("button", { name: "Check for updates" });
     checkBtn.focus();
     fireEvent.click(checkBtn);
     const updateBtn = await screen.findByRole("button", { name: "Update" });
-    expect(screen.getAllByRole("status")).toHaveLength(2);
+    expect(screen.getAllByRole("status")).toHaveLength(1);
 
     updateBtn.focus();
     fireEvent.click(updateBtn);

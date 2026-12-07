@@ -187,28 +187,45 @@ pub fn redact_detail(detail: &str, root: Option<&Path>) -> String {
     out
 }
 
+#[cfg(debug_assertions)]
+fn parse_preview_dialog_arg(raw: &str) -> Option<StartupMessage> {
+    if let Ok(n) = raw.parse::<usize>() {
+        return n
+            .checked_sub(1)
+            .and_then(|i| startup_text::ALL_MESSAGES.get(i))
+            .copied();
+    }
+    match raw {
+        "folder-in-use" => Some(StartupMessage::FolderInUse),
+        "folder-not-writable" => Some(StartupMessage::FolderNotWritable),
+        "cannot-locate-folder" => Some(StartupMessage::CannotLocateFolder),
+        "folder-too-new" => Some(StartupMessage::FolderTooNew),
+        "startup-failed" => Some(StartupMessage::StartupFailed),
+        "webview-missing" => Some(StartupMessage::WebViewMissing),
+        "window-failed" => Some(StartupMessage::WindowFailed),
+        "update-failed" => Some(StartupMessage::UpdateFailed),
+        "update-relaunch-failed" => Some(StartupMessage::UpdateRelaunchFailed),
+        "update-rollback-incomplete" => Some(StartupMessage::UpdateRollbackIncomplete),
+        _ => None,
+    }
+}
+
 /// Development only: `Clade.exe --preview-startup-dialog=N` shows startup message N (1-based) in
 /// the language that would be used and exits, so every dialog can be read without breaking the
 /// runtime or the folder. Compiled out of release builds.
 #[cfg(debug_assertions)]
 pub fn preview_requested(root: &Path) {
-    let Some(n) = std::env::args()
+    let Some(id) = std::env::args()
         .find_map(|a| {
             a.strip_prefix("--preview-startup-dialog=")
                 .map(str::to_owned)
         })
-        .and_then(|n| n.parse::<usize>().ok())
-    else {
-        return;
-    };
-    let Some(id) = n
-        .checked_sub(1)
-        .and_then(|i| startup_text::ALL_MESSAGES.get(i))
+        .and_then(|val| parse_preview_dialog_arg(&val))
     else {
         return;
     };
     fail(
-        *id,
+        id,
         Some(root),
         Some("preview of this dialog (development build)"),
     );
@@ -281,12 +298,14 @@ pub fn wake_window_class(root: &Path) -> String {
 }
 
 const WM_CLADE_WAKE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+const WAKE_POLL_ATTEMPTS: usize = 46;
+const WAKE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(40);
 
-/// Another Clade on this PC already owns the folder: signal its per-folder message-only window so
-/// it brings its UI back (it may be hidden while a game runs) instead of reporting an error, and
-/// without colliding with File Explorer windows or separate portable copies.
-pub fn wake_running_instance(root: &Path) -> bool {
-    use std::time::Duration;
+fn wake_running_instance_with_budget(
+    root: &Path,
+    attempts: usize,
+    step: std::time::Duration,
+) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, FindWindowExW, GetWindowThreadProcessId, PostMessageW,
         HWND_MESSAGE,
@@ -294,7 +313,8 @@ pub fn wake_running_instance(root: &Path) -> bool {
 
     let class = wake_window_class(root);
     let wide_class: Vec<u16> = class.encode_utf16().chain(std::iter::once(0)).collect();
-    for attempt in 0..5 {
+    let total_attempts = attempts.max(1);
+    for attempt in 0..total_attempts {
         // SAFETY: `wide_class` is NUL-terminated and outlives the call; `HWND_MESSAGE` scopes the
         // lookup strictly to message-only windows.
         let hwnd = unsafe {
@@ -316,11 +336,19 @@ pub fn wake_running_instance(root: &Path) -> bool {
                 return PostMessageW(hwnd, WM_CLADE_WAKE, 0, 0) != 0;
             }
         }
-        if attempt + 1 < 5 {
-            std::thread::sleep(Duration::from_millis(40));
+        if attempt + 1 < total_attempts {
+            std::thread::sleep(step);
         }
     }
     false
+}
+
+/// Another Clade on this PC already owns the folder: signal its per-folder message-only window so
+/// it brings its UI back (it may be hidden while a game runs) instead of reporting an error, and
+/// without colliding with File Explorer windows or separate portable copies. Polls up to `1800ms`
+/// (`45 * 40ms`) so cold-USB startup finishes creating `clade-wake` before a second click gives up.
+pub fn wake_running_instance(root: &Path) -> bool {
+    wake_running_instance_with_budget(root, WAKE_POLL_ATTEMPTS, WAKE_POLL_STEP)
 }
 
 struct WakeState {
@@ -500,15 +528,56 @@ mod tests {
 
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        assert!(!wake_running_instance(dir_b.path()));
+        assert!(!wake_running_instance_with_budget(
+            dir_b.path(),
+            3,
+            Duration::from_millis(10)
+        ));
 
         let (tx, rx) = mpsc::channel();
-        spawn_wake_listener(dir_a.path(), move || {
-            let _ = tx.send(());
+        let delayed_dir = dir_a.path().to_path_buf();
+        std::thread::spawn(move || {
+            // Simulates a cold-USB first instance creating `clade-wake` ~240ms after acquiring
+            // `RootLock` (past the old 160ms budget, well within the 1800ms budget).
+            std::thread::sleep(Duration::from_millis(240));
+            spawn_wake_listener(&delayed_dir, move || {
+                let _ = tx.send(());
+            });
         });
 
         assert!(wake_running_instance(dir_a.path()));
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        assert!(!wake_running_instance(dir_b.path()));
+        assert!(!wake_running_instance_with_budget(
+            dir_b.path(),
+            3,
+            Duration::from_millis(10)
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn preview_dialog_parser_maps_indices_and_update_slugs() {
+        assert_eq!(
+            parse_preview_dialog_arg("8"),
+            Some(StartupMessage::UpdateFailed)
+        );
+        assert_eq!(
+            parse_preview_dialog_arg("9"),
+            Some(StartupMessage::UpdateRelaunchFailed)
+        );
+        assert_eq!(
+            parse_preview_dialog_arg("10"),
+            Some(StartupMessage::UpdateRollbackIncomplete)
+        );
+        assert_eq!(parse_preview_dialog_arg("0"), None);
+        assert_eq!(parse_preview_dialog_arg("11"), None);
+        assert_eq!(
+            parse_preview_dialog_arg("update-relaunch-failed"),
+            Some(StartupMessage::UpdateRelaunchFailed)
+        );
+        assert_eq!(
+            parse_preview_dialog_arg("update-rollback-incomplete"),
+            Some(StartupMessage::UpdateRollbackIncomplete)
+        );
     }
 }

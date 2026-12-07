@@ -88,6 +88,20 @@ function makeAccounts(
         pending = { resolve, reject };
       }),
   );
+  let deviceCodeCb:
+    | ((prompt: {
+        userCode: string;
+        verificationUri: string;
+        qrUri: string;
+        expiresIn: number;
+      }) => void)
+    | null = null;
+  const deviceSignIn = vi.fn<AccountsApi["deviceSignIn"]>(
+    () =>
+      new Promise<AccountsSnapshot>((resolve, reject) => {
+        pending = { resolve, reject };
+      }),
+  );
   const cancelSignIn = vi.fn<AccountsApi["cancelSignIn"]>(() => {
     const current = pending;
     pending = null;
@@ -100,6 +114,12 @@ function makeAccounts(
       progress = null;
     });
   });
+  const onDeviceSignInCode = vi.fn<AccountsApi["onDeviceSignInCode"]>((cb) => {
+    deviceCodeCb = cb;
+    return Promise.resolve(() => {
+      deviceCodeCb = null;
+    });
+  });
   return {
     list,
     select,
@@ -110,10 +130,18 @@ function makeAccounts(
     createVault,
     unlockVault,
     signIn,
+    deviceSignIn,
     cancelSignIn,
     onSignInProgress,
+    onDeviceSignInCode,
     // test controls
     emit: (stage: SignInStage) => act(() => progress?.(stage)),
+    emitDeviceCode: (prompt: {
+      userCode: string;
+      verificationUri: string;
+      qrUri: string;
+      expiresIn: number;
+    }) => act(() => deviceCodeCb?.(prompt)),
     finish: (next: AccountsSnapshot) =>
       act(async () => {
         snap = next;
@@ -143,19 +171,7 @@ function makeProfiles() {
     loaderOptions: vi.fn<ProfilesApi["loaderOptions"]>(() => Promise.resolve([])),
     create: vi.fn<ProfilesApi["create"]>(() => Promise.reject(new Error("no"))),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -295,10 +311,24 @@ async function clickAdd() {
   return screen.findByRole("dialog");
 }
 
+async function clickAddInBrowser() {
+  const dialog = await clickAdd();
+  const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+  fireEvent.click(inBrowser);
+  return dialog;
+}
+
 describe("signing in", () => {
-  it("walks through the stages, then adds the account and makes it active", async () => {
+  it("asks how to sign in first without opening the browser until a method is chosen", async () => {
     const { accounts, profiles } = await setup(two);
     const dialog = await clickAdd();
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    expect(screen.getByRole("button", { name: "Via QR code on phone" })).toBeTruthy();
+    expect(dialog.textContent).toContain("Microsoft sign-in");
+    expect(accounts.signIn).not.toHaveBeenCalled();
+    expect(accounts.deviceSignIn).not.toHaveBeenCalled();
+
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith(null));
     expect(dialog.textContent).toContain("Opening Microsoft sign-in…");
     expect(dialog.querySelector("input")).toBeNull(); // Microsoft's page does the signing in; no form here
@@ -314,7 +344,7 @@ describe("signing in", () => {
 
   it("cancelling in the launcher stops the sign-in and closes quietly", async () => {
     const { accounts } = await setup(two);
-    await clickAdd();
+    await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -323,7 +353,7 @@ describe("signing in", () => {
 
   it("Escape while waiting also cancels", async () => {
     const { accounts } = await setup(two);
-    const dialog = await clickAdd();
+    const dialog = await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalled());
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -332,7 +362,7 @@ describe("signing in", () => {
 
   it("a browser-side cancel closes without an error message", async () => {
     const { accounts } = await setup(two);
-    await clickAdd();
+    await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalled());
     await accounts.fail(new BackendError("Sign-in was cancelled.", "cancelled"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -340,7 +370,7 @@ describe("signing in", () => {
 
   it("explains that Mojang has not approved the launcher yet, and does not offer to retry", async () => {
     const { accounts } = await setup(two);
-    const dialog = await clickAdd();
+    const dialog = await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalled());
     await accounts.fail(
       new BackendError(
@@ -357,7 +387,7 @@ describe("signing in", () => {
 
   it("tells a missing Java profile apart and lets the person try again", async () => {
     const { accounts } = await setup(two);
-    const dialog = await clickAdd();
+    const dialog = await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledTimes(1));
     await accounts.fail(
       new BackendError(
@@ -396,8 +426,11 @@ describe("signing in", () => {
     expect(go.disabled).toBe(false);
     fireEvent.click(go);
     await waitFor(() => expect(accounts.createVault).toHaveBeenCalledWith("long enough words"));
-    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith(null));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
     expect(dialog.querySelector("input")).toBeNull();
+    expect(accounts.signIn).not.toHaveBeenCalled();
+    fireEvent.click(inBrowser);
+    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith(null));
   });
 
   it("asks to unlock when the store is locked, rejects a wrong passphrase, then continues", async () => {
@@ -412,6 +445,9 @@ describe("signing in", () => {
     expect(screen.getByLabelText<HTMLInputElement>("Passphrase").value).toBe("");
     fireEvent.change(screen.getByLabelText("Passphrase"), { target: { value: "correct horse" } });
     fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    expect(accounts.signIn).not.toHaveBeenCalled();
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith(null));
   });
 
@@ -448,6 +484,8 @@ describe("signing in", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(accounts.vaultStatus).toHaveBeenCalledTimes(2));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith(null));
   });
 
@@ -464,8 +502,10 @@ describe("signing in", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Manage Blake" }));
     await screen.findByRole("dialog");
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("b"));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
     expect(screen.getByRole("dialog").textContent).toContain("Sign in as Blake");
+    fireEvent.click(inBrowser);
+    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("b"));
   });
 
   it("handles createVault rejections, locks while busy, and clears passphrases", async () => {
@@ -518,7 +558,7 @@ describe("signing in", () => {
 
   it("explains timed_out sign-in errors and allows retrying", async () => {
     const { accounts } = await setup(two);
-    await clickAdd();
+    await clickAddInBrowser();
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledTimes(1));
     await accounts.fail(new BackendError("Timed out", "timed_out"));
     expect(screen.getByRole("alert").textContent).toContain(
@@ -534,6 +574,7 @@ describe("signing in", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Manage Blake" }));
     await screen.findByRole("dialog");
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in with browser" }));
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("b"));
 
     await accounts.fail(new BackendError("Different account", "wrong_account"));
@@ -557,17 +598,9 @@ describe("account management modal", () => {
   it("shows the profile, and says in words that an account signed out cannot change its look", async () => {
     const { dialog, accounts } = await openManage();
     expect(dialog.textContent).toContain("Blake");
-    expect(dialog.textContent).toContain("00000000-0000-4000-8000-00000000b002");
-    expect(dialog.textContent).toContain("Needs to sign in again");
     expect(dialog.textContent).toContain("Sign in again to change your Minecraft appearance.");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Choose PNG/ }).disabled).toBe(
-      true,
-    );
-    expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "Restore default" }).disabled,
-    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "Upload skin" })).toBeNull();
     expect(accounts.appearance).not.toHaveBeenCalled();
-    // the old "not available yet" sentences are gone
     expect(dialog.textContent).not.toMatch(/isn.t available in Clade yet|never uploaded/);
   });
 
@@ -577,20 +610,18 @@ describe("account management modal", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Manage Blake" }));
     const dialog = await screen.findByRole("dialog");
     expect(ctx.accounts.appearance).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /Choose PNG/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Upload skin" })).toBeNull();
     expect(dialog.textContent).not.toMatch(/Skin|Cape/);
   });
 
   it("removing needs a confirmation, then removes only the account", async () => {
     const { accounts, profiles } = await openManage();
-    fireEvent.click(screen.getByRole("button", { name: /Sign out and remove/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(accounts.remove).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog").textContent).toContain("profiles, worlds and playtime stay");
-    fireEvent.click(screen.getByRole("button", { name: "Keep account" }));
-    expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: /Sign out and remove/ }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Sign out and remove/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Sign out" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove account" }));
     await waitFor(() => expect(accounts.remove).toHaveBeenCalledWith("b"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -604,7 +635,7 @@ describe("account management modal", () => {
     await openMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "Manage Alex" }));
     await screen.findByRole("dialog");
-    fireEvent.click(screen.getByRole("button", { name: /Sign out and remove/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove account" }));
     await waitFor(() => expect(accounts.remove).toHaveBeenCalledWith("a"));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -621,7 +652,7 @@ describe("account management modal", () => {
         }),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /Sign out and remove/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     const dialog = screen.getByRole("dialog");
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("dialog")).toBeTruthy();
@@ -629,7 +660,7 @@ describe("account management modal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Remove account" }));
     const removing = screen.getByRole<HTMLButtonElement>("button", { name: "Removing…" });
-    const keep = screen.getByRole<HTMLButtonElement>("button", { name: "Keep account" });
+    const keep = screen.getByRole<HTMLButtonElement>("button", { name: "Keep" });
     expect(removing.disabled).toBe(true);
     expect(keep.disabled).toBe(true);
     fireEvent.click(removing);
@@ -650,12 +681,10 @@ describe("account management modal", () => {
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Remove account" }).disabled).toBe(
       false,
     );
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keep account" }).disabled).toBe(
-      false,
-    );
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keep" }).disabled).toBe(false);
     expect(screen.getByRole("dialog")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Keep account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep" }));
     expect(screen.queryByText(/That account no longer exists\./)).toBeNull();
   });
 
@@ -669,7 +698,7 @@ describe("account management modal", () => {
     const accounts = makeAccounts(two, { exists: true, unlocked: false });
     accounts.appearance
       .mockRejectedValueOnce(new BackendError("locked", "vault_locked"))
-      .mockResolvedValueOnce({ skinModel: "classic", capes: [] });
+      .mockResolvedValueOnce({ skinModel: "classic", hasCustomSkin: true, capes: [] });
     const profiles = makeProfiles();
     render(<LauncherHome api={profiles} accountsClient={accounts} />);
     await flush();
@@ -691,22 +720,19 @@ describe("account management modal", () => {
 });
 
 describe("launcher settings", () => {
-  it("is tiny: sound effects and volume, and the switch works", async () => {
+  it("is tiny: Language, Theme, Sounds switch and Memory slider on one sheet", async () => {
     await setup(two);
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     await screen.findByRole("dialog");
-    const sw = screen.getByRole("switch", { name: "Sound effects" });
-    const volume = screen.getByRole<HTMLInputElement>("slider", { name: "Volume" });
-    expect(sw.getAttribute("aria-checked")).toBe("true");
-    expect(volume.disabled).toBe(false);
-    expect(screen.getByRole("radiogroup", { name: "Mode" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Language" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeTruthy();
-    expect(screen.queryByRole("radiogroup", { name: "Reduced motion" })).toBeNull();
-    expect(screen.queryByRole("slider", { name: "Memory for Minecraft" })).toBeNull();
+    expect(screen.getByRole("slider", { name: "Memory for Minecraft" })).toBeTruthy();
+    expect(screen.queryByRole("radiogroup", { name: "Mode" })).toBeNull();
+    expect(screen.queryByRole("combobox")).toBeNull();
+    const sw = screen.getByRole("switch", { name: "Sounds" });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(sw);
     await waitFor(() => expect(sw.getAttribute("aria-checked")).toBe("false"));
-    expect(volume.disabled).toBe(true);
   });
 });
 
@@ -727,6 +753,7 @@ describe("accounts in Russian", () => {
     expect(dialog.textContent).toContain("Парольные фразы не совпадают.");
     fireEvent.change(again, { target: { value: "long enough words" } });
     fireEvent.click(screen.getByRole("button", { name: "Продолжить" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Войти через браузер" }));
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalled());
     expect(dialog.textContent).toContain("Открытие входа Microsoft…");
     await accounts.fail(
@@ -743,18 +770,124 @@ describe("accounts in Russian", () => {
     fireEvent.click(screen.getByRole("button", { name: /Аккаунт: Alex/ }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Управление: Alex" }));
     const dialog = await screen.findByRole("dialog");
-    expect(dialog.textContent).toContain("Аккаунт Minecraft Java");
-    expect(dialog.textContent).toContain("Вход выполнен");
-    expect(dialog.textContent).toContain("Скин");
-    expect(dialog.textContent).toContain("Плащ");
+    expect(dialog.textContent).toContain("Alex");
     expect(screen.getByRole("radio", { name: "Классическая" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Выбрать PNG…" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Загрузить скин" })).toBeTruthy();
     expect(await screen.findByText("У этого аккаунта нет плащей.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Выйти и удалить…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Выйти" }));
     expect(dialog.textContent).toContain(
       "Удалить Alex? Профили, миры и время в игре останутся как есть.",
     );
-    expect(screen.getByRole("button", { name: "Оставить аккаунт" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Оставить" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Удалить аккаунт" })).toBeTruthy();
+  });
+
+  it("supports phone QR code sign-in in Russian, switching methods, and copying the code", async () => {
+    setLocale("ru");
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { accounts } = await setup(two);
+    fireEvent.click(screen.getByRole("button", { name: /Аккаунт: Alex/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "+ Добавить аккаунт" }));
+
+    const dialog = await screen.findByRole("dialog");
+    const browserBtn = await screen.findByRole("button", { name: "Войти через браузер" });
+    expect(accounts.signIn).not.toHaveBeenCalled();
+
+    // Start in browser, then switch back to method selection via "Назад" and pick QR code.
+    fireEvent.click(browserBtn);
+    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Назад" }));
+    await waitFor(() => expect(accounts.cancelSignIn).toHaveBeenCalledTimes(1));
+
+    const phoneBtn = await screen.findByRole("button", { name: "По QR-коду с телефона" });
+    fireEvent.click(phoneBtn);
+
+    await waitFor(() => expect(accounts.deviceSignIn).toHaveBeenCalledWith(null));
+    expect(dialog.textContent).toContain("Подготовка QR-кода…");
+
+    accounts.emitDeviceCode({
+      userCode: "MNCGK7B2",
+      verificationUri: "https://www.microsoft.com/link",
+      qrUri: "https://www.microsoft.com/link",
+      expiresIn: 900,
+    });
+    accounts.emit("waiting");
+
+    expect(await screen.findByRole("img", { name: "QR-код для входа в Microsoft" })).toBeTruthy();
+    expect(dialog.textContent).toContain("microsoft.com/link");
+    expect(dialog.textContent).toContain("MNCGK7B2");
+
+    fireEvent.click(screen.getByRole("button", { name: /Скопировать/ }));
+    expect(writeText).toHaveBeenCalledWith("MNCGK7B2");
+    expect(screen.getByRole("button", { name: /Скопировано/ })).toBeTruthy();
+
+    accounts.emit("finishing");
+    expect(dialog.textContent).toContain("Завершение настройки…");
+
+    await accounts.finish({
+      ...two,
+      accounts: [
+        ...two.accounts,
+        {
+          id: "c",
+          username: "PhoneUser",
+          uuid: "00000000-0000-4000-8000-00000000c003",
+          needsSignIn: false,
+          skin: null,
+        },
+      ],
+      active: "c",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("falls back to verificationUri QR when qrUri exceeds 213 bytes, shows microsoft.com/link on re-auth, and still renders userCode if QR cannot encode", async () => {
+    const expiredSnap: AccountsSnapshot = {
+      ...two,
+      accounts: two.accounts.map((a) => (a.id === "a" ? { ...a, needsSignIn: true } : a)),
+      active: "a",
+    };
+    const { accounts } = await setup(expiredSnap);
+    await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Manage Alex" }));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+
+    const phoneBtn = await screen.findByRole("button", { name: "Via QR code on phone" });
+    fireEvent.click(phoneBtn);
+    await waitFor(() => expect(accounts.deviceSignIn).toHaveBeenCalledWith("a"));
+    const dialog = screen.getByRole("dialog");
+
+    // qrUri > 213 bytes throws in encodeQr, falling back cleanly to verificationUri
+    accounts.emitDeviceCode({
+      userCode: "FALL-2026",
+      verificationUri: "https://www.microsoft.com/link",
+      qrUri: `https://www.microsoft.com/link?otc=FALL-2026&ctx=${"x".repeat(200)}`,
+      expiresIn: 900,
+    });
+    accounts.emit("waiting");
+
+    const qrImg = await screen.findByRole("img", { name: "QR code for Microsoft sign-in" });
+    expect(qrImg.getAttribute("class")).toContain("forced-color-adjust-none");
+    // Re-auth displays BOTH the account name prompt and microsoft.com/link
+    expect(dialog.textContent).toContain("Sign in as Alex with Microsoft.");
+    expect(dialog.textContent).toContain("microsoft.com/link");
+    expect(dialog.textContent).toContain("FALL-2026");
+
+    // Even if both qrUri and verificationUri exceed 213 bytes (qrSvg === null), userCode copy button is rendered
+    accounts.emitDeviceCode({
+      userCode: "CODE-ONLY",
+      verificationUri: `https://www.microsoft.com/link?ctx=${"y".repeat(200)}`,
+      qrUri: `https://www.microsoft.com/link?otc=CODE-ONLY&ctx=${"z".repeat(200)}`,
+      expiresIn: 900,
+    });
+    await waitFor(() => expect(dialog.textContent).toContain("CODE-ONLY"));
+    expect(screen.queryByText("Preparing QR code…")).toBeNull();
+    expect(screen.getByRole("button", { name: /Copy code/ })).toBeTruthy();
   });
 });

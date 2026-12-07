@@ -435,13 +435,12 @@ pub async fn plan_launch<T: Transport>(
             )
         })?;
         let effective_mb = crate::system::effective_memory_mb(
-            inst.memory_mb,
+            None,
             default_memory_mb,
             total_memory_mb.or_else(|| memory_snapshot.map(|s| s.total_mb)),
         );
         let memory_mb = if memory_snapshot.is_some() {
-            let clamped =
-                crate::system::launch_memory_mb(inst.memory_mb, default_memory_mb, memory_snapshot);
+            let clamped = crate::system::launch_memory_mb(None, default_memory_mb, memory_snapshot);
             if clamped < effective_mb {
                 tracing::info!(
                     effective_mb,
@@ -464,8 +463,8 @@ pub async fn plan_launch<T: Transport>(
                 access_token: token,
             },
             memory_mb,
-            resolution: embed_resolution.or(inst.resolution),
-            extra_jvm_args: &inst.extra_jvm_args,
+            resolution: embed_resolution,
+            extra_jvm_args: &[],
             sys: &sys,
             temp_dir: &temp,
         })
@@ -745,31 +744,98 @@ async fn start(
     Ok(())
 }
 
-fn read_output_tail(path: &std::path::Path) -> Vec<String> {
+const MAX_TAIL_BYTES: u64 = 64 * 1024;
+const MAX_TAIL_LINES: usize = 250;
+const MAX_TAIL_LINE_CHARS: usize = 4_000;
+
+fn clip_tail_line(line: &str) -> String {
+    if line.len() <= MAX_TAIL_LINE_CHARS {
+        return line.to_owned();
+    }
+    match line.char_indices().nth(MAX_TAIL_LINE_CHARS) {
+        Some((idx, _)) => line[..idx].to_owned(),
+        None => line.to_owned(),
+    }
+}
+
+fn read_output_tail(root: &PortableRoot, path: &std::path::Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
+    if fsutil::reject_links_between(root.path(), path).is_err()
+        || fsutil::is_link(path).unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let Ok(mut f) = std::fs::File::open(path) else {
         return Vec::new();
     };
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return Vec::new();
     };
-    let skip = len.saturating_sub(64 * 1024);
+    let skip = len.saturating_sub(MAX_TAIL_BYTES);
     if skip > 0 && f.seek(SeekFrom::Start(skip)).is_err() {
         return Vec::new();
     }
-    let mut buf = Vec::new();
-    if f.take(64 * 1024).read_to_end(&mut buf).is_err() {
+    let want = usize::try_from(len.saturating_sub(skip).min(MAX_TAIL_BYTES)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(want);
+    if f.take(MAX_TAIL_BYTES).read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&buf)
+    let text = String::from_utf8_lossy(&buf);
+    let slice: &str = if skip > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => &text,
+        }
+    } else {
+        &text
+    };
+    slice
         .lines()
         .rev()
-        .take(250)
-        .map(str::to_owned)
+        .take(MAX_TAIL_LINES)
+        .map(clip_tail_line)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
         .collect()
+}
+
+fn merge_output_tail(carry: Vec<String>, fresh: Vec<String>) -> Vec<String> {
+    if fresh.len() >= MAX_TAIL_LINES || carry.is_empty() {
+        return fresh;
+    }
+    let needed = MAX_TAIL_LINES - fresh.len();
+    let keep_from = carry.len().saturating_sub(needed);
+    let mut combined = Vec::with_capacity(carry.len() - keep_from + fresh.len());
+    combined.extend(carry.into_iter().skip(keep_from));
+    combined.extend(fresh);
+    combined
+}
+
+/// Bounds a reattached game's `.out` file to [`crate::game_session::OUTPUT_LIMIT_BYTES`] on long
+/// sessions, preserving the latest tail lines across truncations so crash classification still has
+/// context if the process exits right after a reset.
+fn cap_reattached_output(root: &PortableRoot, path: &std::path::Path, carry: &mut Vec<String>) {
+    if fsutil::reject_links_between(root.path(), path).is_err()
+        || fsutil::is_link(path).unwrap_or(true)
+    {
+        return;
+    }
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return;
+    };
+    if len < crate::game_session::OUTPUT_LIMIT_BYTES {
+        return;
+    }
+    let snap = read_output_tail(root, path);
+    if !snap.is_empty() {
+        *carry = merge_output_tail(std::mem::take(carry), snap);
+    }
+    if !fsutil::is_link(path).unwrap_or(true) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_len(0);
+        }
+    }
 }
 
 const MAX_ACTIVE_JOURNAL_BYTES: u64 = 256 * 1024;
@@ -875,6 +941,18 @@ pub fn reattach_live_sessions(app: &AppHandle) {
         tauri::async_runtime::spawn(async move {
             let mut tracker =
                 SessionTracker::resume(journal_path, session, Instant::now()).with_unbiased_clock();
+            let out_path = crate::game_session::output_dir(&root).join(format!("{id}.out"));
+            let mut carry_tail: Vec<String> = {
+                let root_cap = root.clone();
+                let out_cap = out_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut carry = Vec::new();
+                    cap_reattached_output(&root_cap, &out_cap, &mut carry);
+                    carry
+                })
+                .await
+                .unwrap_or_default()
+            };
 
             let mut wait_task = tokio::task::spawn_blocking(move || proc_handle.wait_blocking());
             let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -887,6 +965,16 @@ pub fn reattach_live_sessions(app: &AppHandle) {
                         if let Err(e) = tracker.tick(now_unix(), Instant::now()) {
                             tracing::warn!(error = %e, "playtime heartbeat failed");
                         }
+                        let root_cap = root.clone();
+                        let out_cap = out_path.clone();
+                        let prev = std::mem::take(&mut carry_tail);
+                        carry_tail = tokio::task::spawn_blocking(move || {
+                            let mut carry = prev;
+                            cap_reattached_output(&root_cap, &out_cap, &mut carry);
+                            carry
+                        })
+                        .await
+                        .unwrap_or_default();
                     }
                 }
             };
@@ -906,9 +994,8 @@ pub fn reattach_live_sessions(app: &AppHandle) {
                     }
                 };
 
-                let out_path =
-                    crate::game_session::output_dir(&root_finish).join(format!("{id_finish}.out"));
-                let tail_lines = read_output_tail(&out_path);
+                let tail_lines =
+                    merge_output_tail(carry_tail, read_output_tail(&root_finish, &out_path));
                 let status = raw_exit.map(|c| {
                     use std::os::windows::process::ExitStatusExt;
                     std::process::ExitStatus::from_raw(c)

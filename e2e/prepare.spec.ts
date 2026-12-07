@@ -249,7 +249,13 @@ test.describe("preparing a profile", () => {
   test("Verify files re-checks the selected profile", async ({ page, backend, openApp }) => {
     await openApp();
     await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.verify") }).click();
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: "Survival" }) })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: text("profile.verify") })
+      .click();
     await expect(page.getByRole("dialog", { name: "Survival" })).toBeVisible();
     const dialog = page.getByRole("dialog");
     await expect
@@ -289,7 +295,13 @@ test.describe("preparing a profile", () => {
   }) => {
     await openApp();
     await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.verify") }).click();
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: "Survival" }) })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: text("profile.verify") })
+      .click();
     await expect(page.getByRole("dialog", { name: "Survival" })).toBeVisible();
     const dialog = page.getByRole("dialog");
     await expect

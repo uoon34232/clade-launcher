@@ -14,9 +14,12 @@ import {
   MAX_SKIN_BYTES,
   accountsApi,
   accountsEvents,
+  capeSize,
   parseAccounts,
   parseAppearance,
+  parseDevicePrompt,
   skinSize,
+  type DeviceSignInPrompt,
   type SignInStage,
 } from "./api";
 import { BackendError } from "@/lib/ipc";
@@ -141,12 +144,13 @@ describe("accounts api", () => {
       ["remove", () => accountsApi.remove("a")],
       ["appearance", () => accountsApi.appearance("a")],
       ["setSkin", () => accountsApi.setSkin("a", "classic", new Uint8Array([1]))],
-      ["resetSkin", () => accountsApi.resetSkin("a")],
+      ["setSkinModel", () => accountsApi.setSkinModel("a", "slim")],
       ["setCape", () => accountsApi.setCape("a", CAPE)],
       ["vaultStatus", () => accountsApi.vaultStatus()],
       ["createVault", () => accountsApi.createVault("test-passphrase")],
       ["unlockVault", () => accountsApi.unlockVault("test-passphrase")],
       ["signIn", () => accountsApi.signIn(null)],
+      ["deviceSignIn", () => accountsApi.deviceSignIn(null)],
       ["resetVault", () => accountsApi.resetVault()],
       ["cancelSignIn", () => accountsApi.cancelSignIn()],
     ];
@@ -159,8 +163,10 @@ describe("accounts api", () => {
     expect(invoke).not.toHaveBeenCalled();
 
     const offProgress = await accountsApi.onSignInProgress(() => {});
+    const offDeviceCode = await accountsApi.onDeviceSignInCode(() => {});
     const offChanged = await accountsEvents.onChanged(() => {});
     expect(offProgress()).toBeUndefined();
+    expect(offDeviceCode()).toBeUndefined();
     expect(offChanged()).toBeUndefined();
     expect(listen).not.toHaveBeenCalled();
   });
@@ -435,14 +441,20 @@ describe("appearance api", () => {
       }),
     ).toEqual({
       skinModel: "slim",
+      hasCustomSkin: true,
       capes: [
         { id: CAPE, alias: "Migrator", active: true },
         { id: CAPE.toUpperCase(), alias: null, active: false },
       ],
     });
-    expect(parseAppearance(null)).toEqual({ skinModel: null, capes: [] });
+    expect(parseAppearance(null)).toEqual({ skinModel: null, hasCustomSkin: false, capes: [] });
     expect(parseAppearance({ skinVariant: "wide" }).skinModel).toBeNull();
     expect(parseAppearance({ skinVariant: "classic" }).skinModel).toBe("classic");
+    expect(parseAppearance({ skinVariant: "classic", hasCustomSkin: false })).toEqual({
+      skinModel: "classic",
+      hasCustomSkin: false,
+      capes: [],
+    });
   });
 
   it("sends appearance payloads and parses every response", async () => {
@@ -450,6 +462,7 @@ describe("appearance api", () => {
     invoke
       .mockResolvedValueOnce({
         skinVariant: "classic",
+        hasCustomSkin: true,
         capes: [
           { id: CAPE, alias: "Migrator", active: false, url: "https://example.test/cape.png" },
           { id: "bad-id", alias: "ignored", active: true },
@@ -458,40 +471,55 @@ describe("appearance api", () => {
       })
       .mockResolvedValueOnce({
         skinVariant: "slim",
+        hasCustomSkin: true,
         capes: [{ id: CAPE, alias: "Migrator", active: false }],
       })
-      .mockResolvedValueOnce({ skinVariant: null, capes: [] })
       .mockResolvedValueOnce({
         skinVariant: "classic",
+        hasCustomSkin: true,
+        capes: [{ id: CAPE, alias: "Migrator", active: false }],
+      })
+      .mockResolvedValueOnce({
+        skinVariant: "classic",
+        hasCustomSkin: true,
         capes: [{ id: CAPE, alias: "Migrator", active: true }],
       })
       .mockResolvedValueOnce({
         skinVariant: "classic",
+        hasCustomSkin: true,
         capes: [{ id: CAPE, alias: "Migrator", active: false }],
       });
 
     expect(await accountsApi.appearance("acc")).toEqual({
       skinModel: "classic",
+      hasCustomSkin: true,
       capes: [{ id: CAPE, alias: "Migrator", active: false }],
     });
     expect(await accountsApi.setSkin("acc", "slim", new Uint8Array([1, 2, 3]))).toEqual({
       skinModel: "slim",
+      hasCustomSkin: true,
       capes: [{ id: CAPE, alias: "Migrator", active: false }],
     });
-    expect(await accountsApi.resetSkin("acc")).toEqual({ skinModel: null, capes: [] });
+    expect(await accountsApi.setSkinModel("acc", "classic")).toEqual({
+      skinModel: "classic",
+      hasCustomSkin: true,
+      capes: [{ id: CAPE, alias: "Migrator", active: false }],
+    });
     expect(await accountsApi.setCape("acc", CAPE)).toEqual({
       skinModel: "classic",
+      hasCustomSkin: true,
       capes: [{ id: CAPE, alias: "Migrator", active: true }],
     });
     expect(await accountsApi.setCape("acc", null)).toEqual({
       skinModel: "classic",
+      hasCustomSkin: true,
       capes: [{ id: CAPE, alias: "Migrator", active: false }],
     });
 
     expect(invoke.mock.calls).toEqual([
       ["account_appearance", { id: "acc" }],
       ["set_account_skin", { id: "acc", variant: "slim", png: [1, 2, 3] }],
-      ["reset_account_skin", { id: "acc" }],
+      ["set_account_skin_variant", { id: "acc", variant: "classic" }],
       ["set_account_cape", { id: "acc", capeId: CAPE }],
       ["set_account_cape", { id: "acc", capeId: null }],
     ]);
@@ -519,7 +547,7 @@ describe("appearance api", () => {
     });
 
     invoke.mockRejectedValueOnce({ code: "busy", message: "Another change is still running." });
-    await expect(accountsApi.resetSkin("acc")).rejects.toMatchObject({
+    await expect(accountsApi.setSkinModel("acc", "slim")).rejects.toMatchObject({
       code: "busy",
       message: "Another change is still running.",
     });
@@ -529,5 +557,97 @@ describe("appearance api", () => {
       code: "busy",
       message: "Another change is still running.",
     });
+  });
+
+  it("validates inline cape PNG textures and device-code sign-in prompts", async () => {
+    const cape64x32 = testSkin(64, 32);
+    const cape22x17 = testSkin(22, 17);
+    expect(capeSize(cape64x32)).toEqual({ width: 64, height: 32 });
+    expect(capeSize(cape22x17)).toEqual({ width: 22, height: 17 });
+    expect(capeSize(testSkin(50, 50))).toBeNull();
+    expect(capeSize("https://textures.minecraft.net/texture/abcd")).toBeNull();
+
+    const parsed = parseAppearance({
+      skinVariant: "classic",
+      capes: [
+        { id: CAPE, alias: "Pan", active: true, texture: cape64x32 },
+        {
+          id: "22222222-3333-4444-8555-666666666666",
+          alias: "BadUrl",
+          active: false,
+          texture: "https://textures.minecraft.net/texture/abcd",
+        },
+      ],
+    });
+    expect(parsed.capes[0]).toEqual({
+      id: CAPE,
+      alias: "Pan",
+      active: true,
+      texture: cape64x32,
+      textureDimensions: { width: 64, height: 32 },
+    });
+    expect(parsed.capes[1]).toEqual({
+      id: "22222222-3333-4444-8555-666666666666",
+      alias: "BadUrl",
+      active: false,
+    });
+
+    expect(
+      parseDevicePrompt({
+        userCode: "mncg-k7b2",
+        verificationUri: "https://www.microsoft.com/link",
+        qrUri: "https://www.microsoft.com/link?otc=MNCG-K7B2",
+        expiresIn: 900,
+      }),
+    ).toEqual({
+      userCode: "MNCG-K7B2",
+      verificationUri: "https://www.microsoft.com/link",
+      qrUri: "https://www.microsoft.com/link?otc=MNCG-K7B2",
+      expiresIn: 900,
+    });
+    expect(
+      parseDevicePrompt({
+        userCode: "ABCD1234",
+        verificationUri: "http://www.microsoft.com/link",
+        qrUri: "https://www.microsoft.com/link?otc=ABCD1234",
+        expiresIn: 900,
+      }),
+    ).toBeNull();
+    expect(
+      parseDevicePrompt({
+        userCode: "ABCD1234",
+        verificationUri: "https://evil.example/link",
+        qrUri: "https://evil.example/link",
+        expiresIn: 900,
+      }),
+    ).toBeNull();
+
+    tauri(true);
+    const unlisten = vi.fn();
+    listen.mockResolvedValueOnce(unlisten);
+    const seen: DeviceSignInPrompt[] = [];
+    const off = await accountsApi.onDeviceSignInCode((p) => seen.push(p));
+    const handler = listen.mock.calls[0]?.[1];
+    handler?.({
+      payload: {
+        userCode: "clde2026",
+        verificationUri: "https://www.microsoft.com/link",
+        qrUri: "https://www.microsoft.com/link?otc=CLDE2026",
+        expiresIn: 600,
+      },
+    });
+    handler?.({ payload: { userCode: "bad", verificationUri: "https://evil.example" } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.userCode).toBe("CLDE2026");
+    off();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+
+    invoke.mockResolvedValueOnce({
+      accounts: [{ id: "a", username: "Alex", uuid: "u", needsSignIn: false }],
+      active: "a",
+      capabilities: { signIn: true, skin: true, cape: true },
+    });
+    expect((await accountsApi.deviceSignIn(null)).active).toBe("a");
+    expect(invoke).toHaveBeenLastCalledWith("begin_device_sign_in", { accountId: null });
   });
 });

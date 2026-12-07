@@ -188,12 +188,15 @@ fn prune(dir: &Path) {
     let mut files: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "log")
+                && !crate::portable::fsutil::is_link(p).unwrap_or(true)
+        })
         .collect();
     files.sort();
     let excess = files.len().saturating_sub(KEEP_LOGS);
     for old in files.into_iter().take(excess) {
-        let _ = fs::remove_file(old);
+        let _ = crate::portable::fsutil::remove_file_with_retry(&old);
     }
 }
 
@@ -204,13 +207,37 @@ struct SessionLog {
 }
 
 impl SessionLog {
+    #[cfg(test)]
     fn open(dir: &Path, name: &str) -> std::io::Result<(Self, PathBuf)> {
+        Self::open_in(dir, dir, name)
+    }
+
+    fn open_in(root: &Path, dir: &Path, name: &str) -> std::io::Result<(Self, PathBuf)> {
+        crate::portable::fsutil::reject_links_between(root, dir)?;
         fs::create_dir_all(dir)?;
+        crate::portable::fsutil::reject_links_between(root, dir)?;
+        if crate::portable::fsutil::is_link(dir)? {
+            return Err(std::io::Error::other(
+                "refusing to open session log in a link directory",
+            ));
+        }
         prune(dir);
         let path = dir.join(name);
+        crate::portable::fsutil::reject_links_between(root, &path)?;
+        if matches!(crate::portable::fsutil::is_link(&path), Ok(true)) {
+            return Err(std::io::Error::other(
+                "refusing to write session log through a link",
+            ));
+        }
+        let file = File::create(&path)?;
+        if crate::portable::fsutil::is_link(&path)? {
+            return Err(std::io::Error::other(
+                "refusing to write session log through a link",
+            ));
+        }
         Ok((
             Self {
-                file: BufWriter::with_capacity(64 * 1024, File::create(&path)?),
+                file: BufWriter::with_capacity(64 * 1024, file),
                 written: 0,
                 capped: false,
             },
@@ -330,6 +357,11 @@ pub const OUTPUT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 /// Empties a file in place. Safe while a game has it open for appending: its next write simply goes to
 /// the new end of the file.
 fn empty_file(path: &Path) -> std::io::Result<()> {
+    if crate::portable::fsutil::is_link(path)? {
+        return Err(std::io::Error::other(
+            "refusing to truncate game output through a link",
+        ));
+    }
     fs::OpenOptions::new().write(true).open(path)?.set_len(0)
 }
 
@@ -341,14 +373,32 @@ fn empty_file(path: &Path) -> std::io::Result<()> {
 /// while the game keeps running (the bound above) without the game's next write leaving a gap.
 pub fn open_output(root: &PortableRoot, id: &InstanceId) -> std::io::Result<(File, PathBuf)> {
     let dir = output_dir(root);
+    crate::portable::fsutil::reject_links_between(root.path(), &dir)?;
     fs::create_dir_all(&dir)?;
+    crate::portable::fsutil::reject_links_between(root.path(), &dir)?;
+    if crate::portable::fsutil::is_link(&dir)? {
+        return Err(std::io::Error::other(
+            "refusing to use linked game output directory",
+        ));
+    }
     let path = dir.join(format!("{id}.out"));
+    crate::portable::fsutil::reject_links_between(root.path(), &path)?;
+    if matches!(crate::portable::fsutil::is_link(&path), Ok(true)) {
+        return Err(std::io::Error::other(
+            "refusing to open linked game output file",
+        ));
+    }
     // Start empty even if a previous (orphaned) game left output in the file.
     fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(&path)?;
+    if crate::portable::fsutil::is_link(&path)? {
+        return Err(std::io::Error::other(
+            "refusing to open linked game output file",
+        ));
+    }
     let file = fs::OpenOptions::new().append(true).open(&path)?;
     Ok((file, path))
 }
@@ -362,11 +412,24 @@ pub fn sweep_output(root: &PortableRoot) {
         .into_iter()
         .map(|(_, s)| s.instance_id.to_string())
         .collect();
-    let Ok(entries) = fs::read_dir(output_dir(root)) else {
+    let dir = output_dir(root);
+    if crate::portable::fsutil::reject_links_between(root.path(), &dir).is_err() {
+        return;
+    }
+    if crate::portable::fsutil::is_link(&dir).unwrap_or(true) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
     for e in entries.flatten() {
         let path = e.path();
+        if crate::portable::fsutil::is_link(&path).unwrap_or(true) {
+            continue;
+        }
+        if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let is_live = path.extension().and_then(|x| x.to_str()) == Some("out")
             && path
                 .file_stem()
@@ -413,6 +476,9 @@ async fn tail_file(
     mut done: tokio::sync::watch::Receiver<bool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if crate::portable::fsutil::is_link(&path).unwrap_or(true) {
+        return;
+    }
     let Ok(mut file) = tokio::fs::File::open(&path).await else {
         return;
     };
@@ -518,7 +584,8 @@ pub async fn supervise(mut child: Child, watch: Watch<'_>, on_playing: impl Fn()
 
     let stamp = (watch.now_unix)();
     let redactor = Redactor::new(watch.secrets);
-    let (mut log, log_path) = match SessionLog::open(
+    let (mut log, log_path) = match SessionLog::open_in(
+        watch.root.path(),
         &logs_dir(watch.root, watch.instance),
         &format!("{stamp}-{pid}.log"),
     ) {

@@ -1,16 +1,48 @@
 # Changelog
 
-All notable changes to Clade Launcher will be documented in this file.
-
-The project is currently in pre-release (`0.2.0` follows the initial `0.1.0` preview); each version section below serves as its release notes.
+All notable changes to Clade Launcher will be documented in this file. Each version section below serves as the release notes for that tag.
 
 ## Release policy
 
-Clade follows semantic versioning where practical.
-
-The initial `0.x` releases are preview builds rather than `1.0.0`. Breaking changes may occur during the preview period.
+Clade follows semantic versioning. Stable `1.x` releases preserve portable folder compatibility across updates (`--apply-update` and manual ZIP replacement).
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-07
+
+Before you run it: Clade targets **Windows 10 (64-bit) and Windows 11 (64-bit) (`x64`)**. Clade is an open-source portable build and is not code-signed, so Windows SmartScreen may warn about `Clade.exe`, and Windows 11 Smart App Control in enforcement mode may block it completely, with no "Run anyway" option. Please do not disable or bypass Windows security features to run Clade. Report bugs in [GitHub Issues](https://github.com/uoon34232/clade-launcher/issues/new/choose) and never post passwords, sign-in codes, tokens or vault files.
+
+### Added
+
+- **Phone QR sign-in (Microsoft OAuth 2.0 Device Code):** sign in on a phone or second device via `microsoft.com/link` alongside browser PKCE sign-in, with the verification URL encoded locally in memory as an ISO/IEC 18004 QR code (`src/lib/qr/qr.ts`) and zero external QR requests.
+- **Inline interactive 3D cape carousel & live skin model switching:** preview owned capes directly inside the Account dialog on an interactive 360° 3D stage (`CapeStage`, backed by validated `textures.minecraft.net` cape textures cached in `cache/capes/`), equip or hide capes inline (`Equip` / `Equipped · Hide`), and toggle the active skin live between `Classic` and `Slim` (`POST /minecraft/profile/skins`) without re-uploading a file.
+- **Bottom-rounded framed game stage:** `Inside Clade` clips the embedded Minecraft window to `8dp` rounded bottom corners (`HRGN`) with synchronized DWM window transitions.
+
+### Changed
+
+- **Minimalist editorial redesign of all dialogs (`v1.0.0`):** consolidated Settings into a single compact sheet (`Language` for `English` / `Русский`, `Theme` for `Auto` / `Light` Warm Paper / `Dark` Graphite Paper, `Sounds`, `Memory` slider with compact `Auto` button, and `Game window` for `Inside Clade` vs `Separate`), paired with a quiet footer (`Folder`, `v1.0.0 · Update`, a `⋯` `More actions` menu for `Export diagnostics`, `Delete archived vaults`, and `Reset settings`, the interactive cat easter egg, and `Done`).
+- **Streamlined Create Profile & Edit Profile dialogs:** default to `Releases` and the automatic `Recommended` loader version (`Vanilla`, `Fabric`, `Forge`, `NeoForge`, `Quilt`) with a quiet one-click toggle to include **Snapshots / Old Beta / Old Alpha** and select a **specific loader version**; Edit Profile focuses on `Name`, `Minecraft version` (plus loader version for modded profiles), `Open folder`, `Verify files`, and non-destructive `Remove` (`instances/.removed/`).
+- **Right-edge hover gear dock menus:** `AccountMenu` and `ProfileSelector` rows highlight as full-row pills and reveal their Account / Profile settings gear cleanly on pointer hover (remaining always visible on touch devices without hover).
+- **Stable-channel update filtering:** manual update checks ignore pre-release GitHub tags on stable builds so `1.0.x` installations only offer verified stable releases.
+
+### Removed
+
+- Removed the `Simple` / `Advanced` interface mode toggle (`ui_mode`), per-profile RAM / resolution / extra JVM argument overrides, profile duplication, separate `Hide Clade` / exit-visibility toggles, and the `Reset skin` button.
+
+### Fixed
+
+- **Framed game (`Inside Clade`) fullscreen & hung-JVM resilience:** restored the Windows taskbar reliably when leaving `F11` fullscreen inside framed mode, and added hung-JVM detach protection so closing or detaching never freezes Clade's UI if the game process stops responding.
+- **Dual-stack `SO_EXCLUSIVEADDRUSE` loopback OAuth:** bound the browser OAuth PKCE redirect listener across `127.0.0.1` and `[::1]` with Win32 `SO_EXCLUSIVEADDRUSE` so localhost callbacks work over both IPv4 and IPv6 while preventing local port hijacking.
+- **In-app updater Defender lock retries:** added bounded retry backoff around staged portable file swaps and cleanup when Windows Defender or antivirus scanners briefly hold handles on newly unpacked files.
+- **Windows 10 & Windows 11 21H2 window backdrop:** gated DWM Mica backdrop calls accurately so Windows 10 and Windows 11 21H2 (`build < 22621`) stay cleanly on Clade's opaque Warm Paper / Graphite Paper window surface.
+- **Windows long-path hardening:** hardened portable filesystem path handling across deep instance, library, and archive extraction paths on Windows.
+
+### Known limitations
+
+- 64-bit Windows 10 and Windows 11 (`x64`) only. On Windows 10, FAT32 and exFAT drives do not support persistent ACLs, so Clade cannot grant the bundled WebView2 runtime's AppContainer permissions on those drives and falls back to the PC's installed Evergreen WebView2 runtime; prefer NTFS if a clean Windows 10 PC may not have WebView2 installed.
+- Open-source portable build, not code-signed. SmartScreen may warn, and Smart App Control in enforcement mode may block `Clade.exe` outright.
+- No background auto-update: checking for and installing updates runs strictly on demand in Settings (`v1.0.0 · Update`).
+- Launching needs a network connection once the saved Minecraft sign-in has expired. There is no offline mode.
 
 ## [0.2.0]
 
@@ -102,3 +134,8 @@ Before you run it: the Preview targets **Windows 10 (64-bit) and Windows 11 (64-
 - No automatic self-update yet: use **Check for updates** in Settings and extract the new portable ZIP.
 - Skin and cape changes are new and have not yet been tried against a real Minecraft account, so report anything odd.
 - Launching needs a network connection once the saved Minecraft sign-in has expired. There is no offline mode.
+
+[unreleased]: https://github.com/uoon34232/clade-launcher/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/uoon34232/clade-launcher/compare/v0.2.0...v1.0.0
+[0.2.0]: https://github.com/uoon34232/clade-launcher/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/uoon34232/clade-launcher/releases/tag/v0.1.0

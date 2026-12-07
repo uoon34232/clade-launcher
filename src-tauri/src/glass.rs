@@ -568,6 +568,11 @@ pub fn is_dark(app: &AppHandle) -> bool {
 fn refresh_locked(app: &AppHandle, state: &GlassState, hwnd: Option<isize>) {
     let settings = app.state::<crate::ui_settings::SettingsState>();
     let mode = settings.transparency();
+    let effective_mode = if crate::system::supports_system_backdrop() {
+        mode.as_str()
+    } else {
+        "off"
+    };
     let dark = wanted_dark(&settings.theme(), state.system_dark());
     let window_hidden = hwnd.is_some_and(|h| {
         // SAFETY: `h` was verified by `resolve_hwnd`; `IsWindowVisible` reads window visibility
@@ -575,7 +580,7 @@ fn refresh_locked(app: &AppHandle, state: &GlassState, hwnd: Option<isize>) {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) == 0 }
     });
     if let Some(status) = state.apply_refresh(
-        &mode,
+        effective_mode,
         dark,
         crate::system::high_contrast(),
         window_hidden,
@@ -600,9 +605,40 @@ pub fn refresh(app: &AppHandle) {
 pub fn suspend(app: &AppHandle) {
     let state = app.state::<GlassState>();
     let hwnd = state.resolve_hwnd(app);
-    let dark = is_dark(app);
-    let _gate = state.gate.lock();
-    state.apply_suspend(dark, &WindowBackdrop { app, hwnd });
+    if hwnd.is_some_and(|h| {
+        // SAFETY: `h` was verified by `resolve_hwnd`; fast path when already hidden.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) == 0 }
+    }) {
+        let dark = is_dark(app);
+        let _gate = state.gate.lock();
+        if hwnd.is_some_and(|h| {
+            // SAFETY: re-verify `IsWindowVisible == 0` under `gate` so a concurrent wake is honored.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) == 0 }
+        }) {
+            state.apply_suspend(dark, &WindowBackdrop { app, hwnd });
+        }
+        return;
+    }
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_clone.state::<GlassState>();
+        let Some(h) = state.resolve_hwnd(&app_clone) else {
+            return;
+        };
+        let dark = is_dark(&app_clone);
+        let _gate = state.gate.lock();
+        // SAFETY: runs on the main UI STA thread after any queued `window.hide()`; aborts if
+        // `clade-wake` concurrently re-showed the window.
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) == 0 } {
+            state.apply_suspend(
+                dark,
+                &WindowBackdrop {
+                    app: &app_clone,
+                    hwnd: Some(h),
+                },
+            );
+        }
+    });
 }
 
 /// Re-enables backdrop updates and refreshes the window material when the launcher window returns.
@@ -799,20 +835,47 @@ mod native {
         }
     }
 
-    /// Windows 11 22H2 or newer understands the Mica backdrop attribute (`DWMSBT_MAINWINDOW`);
-    /// older versions refuse it, which is reported as an error and leaves Clade opaque.
-    pub fn set_backdrop(hwnd: isize, on: bool, dark: bool) -> Result<(), String> {
+    /// Windows 11 22H2 or newer (`build >= 22621`) understands `DWMWA_SYSTEMBACKDROP_TYPE`
+    /// (`DWMSBT_MAINWINDOW` / `DWMSBT_NONE`). Older Windows 10 and Windows 11 21H2 builds reject
+    /// attribute 38 with `0x80070057`, so opaque mode skips `DWMWA_SYSTEMBACKDROP_TYPE` and
+    /// `extend_frame` cleanly (`Ok(())`) so `DedupBackdrop` latches `AppliedBackdrop` without
+    /// repeating `WARN` logs on every focus event.
+    pub(super) fn set_backdrop_with(
+        backdrop_supported: bool,
+        on: bool,
+        dark: bool,
+        mut set_attr: impl FnMut(i32, i32) -> Result<(), String>,
+        mut set_frame: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
         let dark_val = i32::from(dark);
+        if !backdrop_supported {
+            let _ = set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val);
+            return if on {
+                Err("DWM system backdrop requires Windows 11 22H2 (build 22621) or newer".into())
+            } else {
+                Ok(())
+            };
+        }
         if on {
-            set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val)?;
-            extend_frame(hwnd, true)?;
-            set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+            set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val)?;
+            set_frame(true)?;
+            set_attr(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
         } else {
-            let _ = set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val);
-            let attr = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
-            let frame = extend_frame(hwnd, false);
+            let _ = set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val);
+            let attr = set_attr(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+            let frame = set_frame(false);
             frame.and(attr)
         }
+    }
+
+    pub fn set_backdrop(hwnd: isize, on: bool, dark: bool) -> Result<(), String> {
+        set_backdrop_with(
+            crate::system::supports_system_backdrop(),
+            on,
+            dark,
+            |attr, val| set_attribute(hwnd, attr, val),
+            |whole| extend_frame(hwnd, whole),
+        )
     }
 }
 
@@ -1116,6 +1179,60 @@ mod tests {
         assert_eq!(
             *b.calls.borrow(),
             [(true, false), (true, false), (false, false), (false, false)]
+        );
+    }
+
+    #[test]
+    fn native_backdrop_skips_systembackdrop_attribute_and_latches_opaque_below_22h2() {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+
+        let mut attrs = Vec::new();
+        let mut frames = Vec::new();
+        assert_eq!(
+            native::set_backdrop_with(
+                false,
+                false,
+                true,
+                |attr, val| {
+                    attrs.push((attr, val));
+                    if attr == DWMWA_SYSTEMBACKDROP_TYPE {
+                        Err("0x80070057".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |whole| {
+                    frames.push(whole);
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(attrs, [(DWMWA_USE_IMMERSIVE_DARK_MODE, 1)]);
+        assert!(frames.is_empty());
+
+        let mut on_attrs = Vec::new();
+        let mut on_frames = Vec::new();
+        assert!(native::set_backdrop_with(
+            false,
+            true,
+            false,
+            |attr, val| {
+                on_attrs.push((attr, val));
+                Ok(())
+            },
+            |whole| {
+                on_frames.push(whole);
+                Ok(())
+            },
+        )
+        .is_err());
+        assert_eq!(on_attrs, [(DWMWA_USE_IMMERSIVE_DARK_MODE, 0)]);
+        assert!(
+            on_frames.is_empty(),
+            "must never extend DWM frame when system backdrop is unsupported"
         );
     }
 }

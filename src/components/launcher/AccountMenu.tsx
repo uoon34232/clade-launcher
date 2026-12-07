@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { SettingsIcon } from "lucide-react";
 import {
   DropdownMenu,
@@ -12,6 +12,7 @@ import {
 import type { Account } from "@/lib/accounts/api";
 import { useT } from "@/lib/i18n";
 import { playSound } from "@/lib/sound/soundService";
+import { cn } from "@/lib/utils";
 import { PlayerHead } from "./PlayerHead";
 
 interface Props {
@@ -22,24 +23,25 @@ interface Props {
   onAdd: () => void;
 }
 
+const RIGHT_REVEAL_PX = 76;
+
 const TRIGGER =
   "dock-item group flex h-12 cursor-default items-center gap-2 rounded-[1.25rem] pr-3.5 pl-2 outline-hidden hover:bg-cream/[0.07] focus-visible:ring-2 focus-visible:ring-clay-soft data-popup-open:bg-cream/[0.1]";
-const ROW_ITEM =
-  "min-h-11 gap-2.5 rounded-[0.875rem] py-1.5 pl-2.5 text-cream/80 transition-colors duration-150 data-[checked]:text-cream focus:bg-cream/[0.1] focus:text-cream [&_[data-slot=dropdown-menu-radio-item-indicator]]:text-clay-soft";
 
 /**
  * The dock's account control: the active account (Minecraft head and Java profile name) and a
- * compact menu to switch. Accounts are independent from profiles: choosing one changes who plays,
- * never what is played. The manage icon appears on hover or keyboard focus.
+ * compact menu to switch. Each row highlights as one full-width pill, and the manage gear appears
+ * inside that highlight when moving the pointer toward the right edge (or focusing it via keyboard).
  */
 export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: Props) {
   const t = useT();
   const active = accounts.find((a) => a.id === activeId) ?? accounts[0];
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [rightHoverId, setRightHoverId] = useState<string | null>(null);
+  const [gearFocusedId, setGearFocusedId] = useState<string | null>(null);
   const actionTimerRef = useRef<number | null>(null);
   const radioRefs = useRef(new Map<string, HTMLElement>());
   const manageRefs = useRef(new Map<string, HTMLElement>());
+
   useEffect(
     () => () => {
       if (actionTimerRef.current !== null) window.clearTimeout(actionTimerRef.current);
@@ -55,12 +57,18 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
     }, 0);
   };
 
+  const updateRightZone = (id: string, e: PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nearRight = e.clientX >= rect.right - RIGHT_REVEAL_PX;
+    setRightHoverId((prev) => (nearRight ? (prev === id ? prev : id) : prev === id ? null : prev));
+  };
+
   return (
     <DropdownMenu
       onOpenChange={(open) => {
         if (!open) {
-          setHoveredId(null);
-          setFocusedId(null);
+          setRightHoverId(null);
+          setGearFocusedId(null);
         }
       }}
     >
@@ -101,12 +109,26 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
                   playSound("select");
                   onSelect(id);
                 }}
-                className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-1"
+                className="flex flex-col gap-0.5"
               >
                 {accounts.map((a) => {
-                  const revealed = hoveredId === a.id || focusedId === a.id;
+                  const isChecked = a.id === active.id;
+                  const gearVisible = rightHoverId === a.id || gearFocusedId === a.id;
                   return (
-                    <Fragment key={a.id}>
+                    <div
+                      key={a.id}
+                      role="none"
+                      data-menu-row=""
+                      onPointerEnter={(e) => updateRightZone(a.id, e)}
+                      onPointerMove={(e) => updateRightZone(a.id, e)}
+                      onPointerLeave={() =>
+                        setRightHoverId((prev) => (prev === a.id ? null : prev))
+                      }
+                      className={cn(
+                        "hover:bg-cream/[0.1] has-[:focus]:bg-cream/[0.1] relative flex items-center rounded-[0.875rem] transition-colors duration-150",
+                        isChecked && "bg-cream/[0.06]",
+                      )}
+                    >
                       <DropdownMenuRadioItem
                         ref={(el) => {
                           if (el) radioRefs.current.set(a.id, el);
@@ -114,10 +136,6 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
                         }}
                         value={a.id}
                         closeOnClick
-                        onPointerEnter={() => setHoveredId(a.id)}
-                        onPointerLeave={() => setHoveredId((prev) => (prev === a.id ? null : prev))}
-                        onFocus={() => setFocusedId(a.id)}
-                        onBlur={() => setFocusedId((prev) => (prev === a.id ? null : prev))}
                         onKeyDown={(e) => {
                           if (e.key === "ArrowRight") {
                             e.preventDefault();
@@ -125,7 +143,11 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
                             manageRefs.current.get(a.id)?.focus();
                           }
                         }}
-                        className={`${ROW_ITEM} data-[checked]:bg-cream/[0.06] col-start-1 min-w-0 pr-9`}
+                        className={cn(
+                          "text-cream/80 data-[checked]:text-cream focus:text-cream [&_[data-slot=dropdown-menu-radio-item-indicator]]:text-clay-soft min-h-11 w-full min-w-0 flex-1 gap-2.5 rounded-[0.875rem] bg-transparent py-1.5 pr-15 pl-2.5 transition-colors duration-150 focus:bg-transparent [&_[data-slot=dropdown-menu-radio-item-indicator]]:right-3 [&_[data-slot=dropdown-menu-radio-item-indicator]]:transition-transform [&_[data-slot=dropdown-menu-radio-item-indicator]]:duration-150",
+                          gearVisible &&
+                            "[&_[data-slot=dropdown-menu-radio-item-indicator]]:-translate-x-7",
+                        )}
                       >
                         <PlayerHead
                           account={a}
@@ -146,10 +168,11 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
                           else manageRefs.current.delete(a.id);
                         }}
                         aria-label={t("account.manage", { name: a.username })}
-                        onPointerEnter={() => setHoveredId(a.id)}
-                        onPointerLeave={() => setHoveredId((prev) => (prev === a.id ? null : prev))}
-                        onFocus={() => setFocusedId(a.id)}
-                        onBlur={() => setFocusedId((prev) => (prev === a.id ? null : prev))}
+                        onFocus={() => setGearFocusedId(a.id)}
+                        onBlur={() => setGearFocusedId((prev) => (prev === a.id ? null : prev))}
+                        onPointerLeave={() =>
+                          setGearFocusedId((prev) => (prev === a.id ? null : prev))
+                        }
                         onKeyDown={(e) => {
                           if (e.key === "ArrowLeft") {
                             e.preventDefault();
@@ -157,15 +180,20 @@ export function AccountMenu({ accounts, activeId, onSelect, onManage, onAdd }: P
                             radioRefs.current.get(a.id)?.focus();
                           }
                         }}
-                        className={`focus:bg-cream/[0.1] focus:text-cream col-start-2 size-9 shrink-0 justify-center rounded-[0.75rem] p-0 transition-colors duration-150 ${revealed ? "text-cream" : "text-cream/70"}`}
+                        className={cn(
+                          "absolute top-1/2 right-1.5 z-10 size-8 shrink-0 -translate-y-1/2 justify-center rounded-[0.625rem] bg-transparent p-0 transition-[opacity,background-color,color] duration-150",
+                          gearVisible
+                            ? "text-cream/80 hover:bg-cream/[0.12] hover:text-cream focus:bg-cream/[0.12] focus:text-cream opacity-100"
+                            : "text-cream/70 opacity-0 focus:bg-transparent forced-colors:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
+                        )}
                         onClick={() => {
                           playSound("click");
-                          scheduleMenuAction(() => onManage(a.id)); // after the menu has closed and returned focus
+                          scheduleMenuAction(() => onManage(a.id));
                         }}
                       >
                         <SettingsIcon aria-hidden strokeWidth={1.75} className="size-4" />
                       </DropdownMenuItem>
-                    </Fragment>
+                    </div>
                   );
                 })}
               </DropdownMenuRadioGroup>

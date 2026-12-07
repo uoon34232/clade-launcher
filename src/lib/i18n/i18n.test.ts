@@ -183,10 +183,7 @@ describe("catalog parity (English is canonical, Russian is complete)", () => {
   });
 
   it("leaves no Russian entry empty or still in English (except where English is also empty or a product name)", () => {
-    const sameAllowed = new Set([
-      "accountModal.uuid", // a technical label
-      "create.channel.stable", // intentionally blank
-    ]);
+    const sameAllowed = new Set<string>();
     for (const key of enKeys) {
       const ruMsg = ru[key as keyof typeof ru];
       const enMsg = en[key as keyof typeof en];
@@ -384,18 +381,9 @@ describe("structured backend errors are worded in the current language", () => {
         new BackendError("x", "duplicate_name", { params: { name: "Survival" } }),
       ),
     ).toBe("A profile named “Survival” already exists.");
-    expect(describeCode("profile", "invalid_memory", { min: 1024, max: 12288 })).toBe(
-      "That amount of memory isn’t safe for this computer. Choose between 1 GB and 12 GB.",
+    expect(describeCode("appearance", "skin_too_large")).toBe(
+      "Choose a skin PNG of 256 KB or smaller.",
     );
-    expect(
-      describeCode("profile", "invalid_resolution", {
-        minWidth: 320,
-        maxWidth: 7680,
-        minHeight: 240,
-        maxHeight: 4320,
-      }),
-    ).toBe("Choose a window size between 320×240 and 7680×4320.");
-    expect(describeCode("profile", "invalid_jvm_args")).toMatch(/safe JVM flags/);
     expect(describeCode("profile", "open_failed")).toBe("Windows couldn’t open that folder.");
     setLocale("ru");
     expect(
@@ -406,18 +394,9 @@ describe("structured backend errors are worded in the current language", () => {
         }),
       ),
     ).toBe("Для Minecraft 1.20.1 нет версии Fabric.");
-    expect(describeCode("profile", "invalid_memory", { min: 1024, max: 12288 })).toBe(
-      "Такой объём памяти небезопасен для этого компьютера. Выбери от 1 ГБ до 12 ГБ.",
+    expect(describeCode("appearance", "skin_too_large")).toBe(
+      "Выбери PNG-скин размером до 256 КБ.",
     );
-    expect(
-      describeCode("profile", "invalid_resolution", {
-        minWidth: 320,
-        maxWidth: 7680,
-        minHeight: 240,
-        maxHeight: 4320,
-      }),
-    ).toBe("Выбери размер окна от 320×240 до 7680×4320.");
-    expect(describeCode("profile", "invalid_jvm_args")).toMatch(/безопасные флаги JVM/);
     expect(describeCode("profile", "open_failed")).toBe("Не удалось открыть эту папку в Windows.");
     expect(describeCode("launch", "needs_sign_in")).toBe(
       "Этому аккаунту нужно войти снова, чтобы играть.",
@@ -672,9 +651,6 @@ describe("structured backend errors are worded in the current language", () => {
       "no_compatible_loader",
       "loader_version_not_offered",
       "invalid_name",
-      "invalid_memory",
-      "invalid_resolution",
-      "invalid_jvm_args",
       "network_unavailable",
       "storage",
       "open_failed",
@@ -683,7 +659,6 @@ describe("structured backend errors are worded in the current language", () => {
       "remove_failed",
       "remove_refused",
       "not_found",
-      "duplicate_failed",
       "restore_failed",
     ];
     expect(wanted("profile", profileCodes)).toEqual([]);

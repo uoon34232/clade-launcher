@@ -136,8 +136,10 @@ test.describe("with no account", () => {
       .poll(async () => (await backend.calls("create_vault")).map((c) => c.args))
       .toEqual([{ passphrase: "correct horse battery" }]);
 
-    const working = page.getByRole("dialog", { name: text("signin.addTitle") });
+    const working = page.getByRole("dialog", { name: text("signin.title") });
     await expect(working).toBeVisible();
+    expect(await backend.calls("begin_sign_in")).toHaveLength(0);
+    await working.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await expect(working.getByText(text("signin.stage.opening"))).toBeVisible();
     await waitForPendingSignIn(page);
     await finishSignIn(page, NEW_ACCOUNT);
@@ -185,8 +187,9 @@ test.describe("vault unlock and sign-in flow", () => {
     await expect(pass).toBeDisabled();
 
     await backend.release();
-    const working = page.getByRole("dialog", { name: text("signin.addTitle") });
+    const working = page.getByRole("dialog", { name: text("signin.title") });
     await expect(working).toBeVisible();
+    await working.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await expect(working.getByText(text("signin.stage.opening"))).toBeVisible();
     await waitForPendingSignIn(page);
 
@@ -218,7 +221,8 @@ test.describe("sign-in cancellation and errors", () => {
     await accountTrigger(page).click();
     await page.getByRole("menuitem", { name: text("account.add") }).click();
 
-    const dialog = page.getByRole("dialog", { name: text("signin.addTitle") });
+    const dialog = page.getByRole("dialog", { name: text("signin.title") });
+    await dialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await expect(dialog.getByText(text("signin.stage.opening"))).toBeVisible();
     await waitForPendingSignIn(page);
 
@@ -236,7 +240,8 @@ test.describe("sign-in cancellation and errors", () => {
     await accountTrigger(page).click();
     await page.getByRole("menuitem", { name: text("account.add") }).click();
 
-    const dialog = page.getByRole("dialog", { name: text("signin.addTitle") });
+    const dialog = page.getByRole("dialog", { name: text("signin.title") });
+    await dialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await waitForPendingSignIn(page);
     await failSignIn(page, "approval_required");
 
@@ -259,7 +264,8 @@ test.describe("sign-in cancellation and errors", () => {
     await accountTrigger(page).click();
     await page.getByRole("menuitem", { name: text("account.add") }).click();
 
-    const dialog = page.getByRole("dialog", { name: text("signin.addTitle") });
+    const dialog = page.getByRole("dialog", { name: text("signin.title") });
+    await dialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await waitForPendingSignIn(page);
     await failSignIn(page, "no_java_profile");
 
@@ -368,6 +374,35 @@ test.describe("with two accounts", () => {
     const blakeRow = page.getByRole("menuitemradio", { name: new RegExp(BLAKE.username) });
     await expect(blakeRow).toContainText(text("account.needsSignIn"));
   });
+
+  test("keeps the Manage gear inside the row highlight and reveals it only near the right edge", async ({
+    page,
+    openApp,
+  }) => {
+    await openApp();
+    await accountTrigger(page).click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+
+    const row = menu.locator("[data-menu-row]").first();
+    const manage = menu.getByRole("menuitem", {
+      name: text("account.manage", { name: ALEX.username }),
+    });
+    const [rowBox, manageBox] = await Promise.all([row.boundingBox(), manage.boundingBox()]);
+    expect(rowBox).not.toBeNull();
+    expect(manageBox).not.toBeNull();
+    // Gear sits inside the full-width row pill rather than outside it.
+    expect(manageBox!.x).toBeGreaterThanOrEqual(rowBox!.x);
+    expect(manageBox!.x + manageBox!.width).toBeLessThanOrEqual(rowBox!.x + rowBox!.width + 0.5);
+
+    // Moving over the left half of the row keeps the gear hidden.
+    await page.mouse.move(rowBox!.x + 24, rowBox!.y + rowBox!.height / 2);
+    await expect.poll(() => manage.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+
+    // Moving toward the right edge reveals the gear inside the same highlighted row.
+    await page.mouse.move(rowBox!.x + rowBox!.width - 20, rowBox!.y + rowBox!.height / 2);
+    await expect.poll(() => manage.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  });
 });
 
 test.describe("with an account that needs to sign in again", () => {
@@ -398,7 +433,7 @@ test.describe("with an account that needs to sign in again", () => {
       .click();
     const accountDialog = page.getByRole("dialog", { name: BLAKE.username });
     await expect(accountDialog).toBeVisible();
-    await expect(accountDialog.getByText(text("accountModal.statusNeedsSignIn"))).toBeVisible();
+    await expect(accountDialog.getByRole("alert")).toHaveText(text("appearance.needsSignIn"));
 
     await accountDialog.getByRole("button", { name: text("common.signInAgain") }).click();
     const signInDialog = page.getByRole("dialog", { name: text("signin.againTitle") });
@@ -406,6 +441,7 @@ test.describe("with an account that needs to sign in again", () => {
     await expect(
       signInDialog.getByText(text("signin.againDescription", { name: BLAKE.username })),
     ).toBeVisible();
+    await signInDialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
     await expect
       .poll(async () => (await backend.calls("begin_sign_in")).map((c) => c.args))
       .toEqual([{ accountId: BLAKE.id }]);
@@ -429,21 +465,22 @@ test.describe("account management", () => {
     return dialog;
   };
 
-  test("shows the account's details, with the skin and cape controls ready", async ({
+  test("shows the account's skin and cape controls ready on a compact sheet", async ({
     page,
     openApp,
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await expect(dialog.getByText(text("accountModal.description"))).toBeVisible();
-    await expect(dialog.getByText(BLAKE.uuid)).toBeVisible();
-    await expect(dialog.getByText(text("accountModal.statusSignedIn"))).toBeVisible();
     await expect(
-      dialog.getByRole("button", { name: text("accountModal.choosePng") }),
+      dialog.getByRole("radiogroup", { name: text("accountModal.skinModel") }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: text("accountModal.uploadSkin") }),
     ).toBeEnabled();
+    await expect(dialog.getByText(text("appearance.noCapes"))).toBeVisible();
     // Initial focus never lands on the destructive control.
     await expect(
-      dialog.getByRole("button", { name: text("accountModal.signOutRemove") }),
+      dialog.getByRole("button", { name: text("accountModal.signOutShort") }),
     ).not.toBeFocused();
   });
 
@@ -462,17 +499,17 @@ test.describe("account management", () => {
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await expect(
       dialog.getByText(text("accountModal.confirmRemove", { name: BLAKE.username })),
     ).toBeVisible();
 
-    await dialog.getByRole("button", { name: text("accountModal.keep") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.keepShort") }).click();
     await expect(
       dialog.getByText(text("accountModal.confirmRemove", { name: BLAKE.username })),
     ).toHaveCount(0);
     await expect(
-      dialog.getByRole("button", { name: text("accountModal.signOutRemove") }),
+      dialog.getByRole("button", { name: text("accountModal.signOutShort") }),
     ).toBeFocused();
     expect(await backend.calls("remove_account")).toHaveLength(0);
     expect((await backend.state()).accounts).toHaveLength(2);
@@ -501,7 +538,7 @@ test.describe("account management", () => {
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     // the click really lands on the backdrop, not on the window chrome
     expect(
       await page.evaluate(() => document.elementFromPoint(8, 8)?.getAttribute("data-slot")),
@@ -516,10 +553,10 @@ test.describe("account management", () => {
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await page.keyboard.press("Escape");
     await staysOpen(page, dialog);
-    await dialog.getByRole("button", { name: text("accountModal.keep") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.keepShort") }).click();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
@@ -531,36 +568,40 @@ test.describe("account management", () => {
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await backend.failNext("remove_account", "unknown_account");
     await dialog.getByRole("button", { name: text("accountModal.remove") }).click();
 
     await expect(dialog.getByRole("alert")).toHaveText(text("error.account.unknown_account"));
     await staysOpen(page, dialog);
-    await expect(dialog.getByRole("button", { name: text("accountModal.keep") })).toBeEnabled();
+    await expect(
+      dialog.getByRole("button", { name: text("accountModal.keepShort") }),
+    ).toBeEnabled();
     expect((await backend.state()).accounts).toHaveLength(2);
 
-    await dialog.getByRole("button", { name: text("accountModal.keep") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.keepShort") }).click();
     await expect(dialog.getByRole("alert")).toHaveCount(0);
   });
 
-  test("shows Removing… and disables Keep account while remove_account is in flight", async ({
+  test("shows Removing… and disables Keep while remove_account is in flight", async ({
     page,
     backend,
     openApp,
   }) => {
     await openApp();
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await backend.holdNext("remove_account");
     await dialog.getByRole("button", { name: text("accountModal.remove") }).click();
 
     await expect(
       dialog.getByRole("button", { name: text("accountModal.removing") }),
     ).toBeDisabled();
-    await expect(dialog.getByRole("button", { name: text("accountModal.keep") })).toBeDisabled();
     await expect(
-      dialog.getByRole("button", { name: text("accountModal.choosePng") }),
+      dialog.getByRole("button", { name: text("accountModal.keepShort") }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("button", { name: text("accountModal.uploadSkin") }),
     ).toBeDisabled();
 
     await backend.release();
@@ -577,7 +618,7 @@ test.describe("account management", () => {
   }) => {
     await openApp();
     const dialog = await openManage(page, ALEX.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await dialog.getByRole("button", { name: text("accountModal.remove") }).click();
 
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -598,7 +639,7 @@ test.describe("account management", () => {
     await openApp();
     const profileBefore = await profileTrigger(page).getAttribute("aria-label");
     const dialog = await openManage(page, BLAKE.username);
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await dialog.getByRole("button", { name: text("accountModal.remove") }).click();
 
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -629,7 +670,7 @@ test.describe("removing the last remaining account", () => {
     const dialog = page.getByRole("dialog", { name: ALEX.username });
     await expect(dialog).toBeVisible();
 
-    await dialog.getByRole("button", { name: text("accountModal.signOutRemove") }).click();
+    await dialog.getByRole("button", { name: text("accountModal.signOutShort") }).click();
     await dialog.getByRole("button", { name: text("accountModal.remove") }).click();
 
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -639,5 +680,114 @@ test.describe("removing the last remaining account", () => {
     const state = await backend.state();
     expect(state.accounts).toEqual([]);
     expect(state.active).toBeNull();
+  });
+});
+
+test.describe("phone QR code sign-in", () => {
+  test.use({
+    backendConfig: { accounts: [ALEX], active: ALEX.id, vault: { exists: true, unlocked: true } },
+  });
+
+  test("chooses Via QR code on phone directly without opening the browser, renders QR and code, and completes sign-in", async ({
+    page,
+    backend,
+    openApp,
+  }) => {
+    await openApp();
+    await accountTrigger(page).click();
+    await page.getByRole("menuitem", { name: text("account.add") }).click();
+
+    await expect(page.getByRole("dialog", { name: text("signin.title") })).toBeVisible();
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("button", { name: text("signin.method.browserAction") }),
+    ).toBeVisible();
+    expect(await backend.calls("begin_sign_in")).toHaveLength(0);
+
+    await dialog.getByRole("button", { name: text("signin.method.phone") }).click();
+    await expect(page.getByRole("dialog", { name: text("signin.phoneTitle") })).toBeVisible();
+    await expect
+      .poll(async () => (await backend.calls("begin_device_sign_in")).map((c) => c.args))
+      .toEqual([{ accountId: null }]);
+    expect(await backend.calls("begin_sign_in")).toHaveLength(0);
+
+    const qr = dialog.getByRole("img", { name: text("signin.phone.qrLabel") });
+    await expect(qr).toBeVisible();
+    await expect(dialog.locator("[data-device-code]")).toHaveText("CLDE2026");
+
+    // Fits comfortably inside the 960x600 minimum launcher window without clipping.
+    const [dialogBox, qrBox] = await Promise.all([dialog.boundingBox(), qr.boundingBox()]);
+    expect(dialogBox).not.toBeNull();
+    expect(qrBox).not.toBeNull();
+    expect(dialogBox!.x).toBeGreaterThanOrEqual(16);
+    expect(dialogBox!.x + dialogBox!.width).toBeLessThanOrEqual(960 - 16);
+    expect(qrBox!.width).toBeGreaterThanOrEqual(110);
+
+    await finishSignIn(page, NEW_ACCOUNT);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(accountTrigger(page)).toHaveAccessibleName(
+      text("account.trigger", { name: NEW_ACCOUNT.username }),
+    );
+  });
+
+  test("returns to method choice via Back when browser sign-in fails and completes via QR code", async ({
+    page,
+    backend,
+    openApp,
+  }) => {
+    await openApp();
+    await accountTrigger(page).click();
+    await page.getByRole("menuitem", { name: text("account.add") }).click();
+
+    await expect(page.getByRole("dialog", { name: text("signin.title") })).toBeVisible();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: text("signin.method.browserAction") }).click();
+    await waitForPendingSignIn(page);
+    await failSignIn(page, "browser_unavailable");
+
+    await expect(dialog.getByRole("alert")).toHaveText(text("error.signIn.browser_unavailable"));
+    await dialog.getByRole("button", { name: text("signin.back") }).click();
+    await dialog.getByRole("button", { name: text("signin.method.phone") }).click();
+
+    await expect.poll(async () => (await backend.calls("begin_device_sign_in")).length).toBe(1);
+    await expect(dialog.getByRole("img", { name: text("signin.phone.qrLabel") })).toBeVisible();
+    await finishSignIn(page, NEW_ACCOUNT);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("falls back to verificationUri QR when qrUri exceeds 213 bytes and shows microsoft.com/link during phone re-auth", async ({
+    page,
+    backend,
+    openApp,
+  }) => {
+    await openApp();
+    // Mark ALEX as needing sign-in so re-auth opens with account !== null
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __e2e: {
+          state: { accounts: { id: string; needsSignIn: boolean }[] };
+          emit: (e: string, p: unknown) => void;
+        };
+      };
+      w.__e2e.state.accounts[0].needsSignIn = true;
+      w.__e2e.emit("accounts-changed", null);
+    });
+
+    await playButton(page).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: text("signin.method.phone") }).click();
+    await expect(page.getByRole("dialog", { name: text("signin.phoneTitle") })).toBeVisible();
+
+    // Emit an oversized >213-byte qrUri: QR still renders via verificationUri fallback, and re-auth shows microsoft.com/link
+    await backend.emit("device-sign-in-code", {
+      userCode: "LONG-2026",
+      verificationUri: "https://www.microsoft.com/link",
+      qrUri: `https://www.microsoft.com/link?otc=LONG-2026&ctx=${"x".repeat(200)}`,
+      expiresIn: 900,
+    });
+    await expect(dialog.locator("[data-device-code]")).toHaveText("LONG-2026");
+    await expect(dialog.getByRole("img", { name: text("signin.phone.qrLabel") })).toBeVisible();
+    await expect(dialog).toContainText(text("signin.againDescription", { name: ALEX.username }));
+    await expect(dialog).toContainText("microsoft.com/link");
   });
 });

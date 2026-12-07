@@ -209,7 +209,7 @@ test.describe("the cat in Settings", () => {
   test("is never needed to use Settings", async ({ page, backend, openApp }) => {
     await openApp();
     await openSettings(page);
-    await page.getByRole("switch", { name: text("settings.sound") }).click();
+    await page.getByRole("switch", { name: text("settings.soundShort") }).click();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect.poll(async () => (await backend.state()).ui.soundEnabled).toBe(false);

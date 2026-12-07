@@ -59,19 +59,7 @@ function makeProfiles(initial: ProfilesSnapshot) {
     loaderOptions: vi.fn<ProfilesApi["loaderOptions"]>(() => Promise.resolve([])),
     create: vi.fn<ProfilesApi["create"]>(() => Promise.reject(new Error("no"))),
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -110,8 +98,12 @@ function makeAccounts(accountState: boolean | AccountsSnapshot = true) {
         : Promise.reject(new BackendError("wrong passphrase", "passphrase_mismatch")),
     ),
     signIn: vi.fn<AccountsApi["signIn"]>(() => new Promise(() => undefined)),
+    deviceSignIn: vi.fn<AccountsApi["deviceSignIn"]>(() => new Promise(() => undefined)),
     cancelSignIn: vi.fn<AccountsApi["cancelSignIn"]>(() => Promise.resolve()),
     onSignInProgress: vi.fn<AccountsApi["onSignInProgress"]>(() =>
+      Promise.resolve(() => undefined),
+    ),
+    onDeviceSignInCode: vi.fn<AccountsApi["onDeviceSignInCode"]>(() =>
       Promise.resolve(() => undefined),
     ),
   };
@@ -149,14 +141,24 @@ afterEach(() => cleanup());
 
 async function setup(
   profile: ProfileSummary = ready,
-  options: { signedIn?: boolean; accounts?: AccountsSnapshot } = {},
+  options: {
+    signedIn?: boolean;
+    accounts?: AccountsSnapshot;
+    embedStatus?: LaunchApi["embedStatus"];
+    onEmbedState?: LaunchApi["onEmbedState"];
+  } = {},
 ) {
   const launch = makeLaunch();
+  const launchClient: LaunchApi = {
+    ...launch,
+    ...(options.embedStatus ? { embedStatus: options.embedStatus } : {}),
+    ...(options.onEmbedState ? { onEmbedState: options.onEmbedState } : {}),
+  };
   const profiles = makeProfiles(snap(profile));
   const accounts = makeAccounts(options.accounts ?? options.signedIn);
   render(
     <StrictMode>
-      <LauncherHome api={profiles} accountsClient={accounts} launchClient={launch} />
+      <LauncherHome api={profiles} accountsClient={accounts} launchClient={launchClient} />
     </StrictMode>,
   );
   await flush();
@@ -277,14 +279,14 @@ describe("playing a ready profile", () => {
     expect((await screen.findByRole("dialog")).textContent).toContain("right after starting");
   });
 
-  it("with no signed-in accounts the dock asks to sign in first and opens Add account", async () => {
+  it("with no signed-in accounts the dock asks to sign in first and opens Microsoft sign-in", async () => {
     const { accounts, launch } = await setup(ready, { signedIn: false });
     const signInBtn = button("Sign in to continue") as HTMLButtonElement;
     expect(signInBtn.disabled).toBe(false);
     fireEvent.click(signInBtn);
     await waitFor(() => expect(accounts.vaultStatus).toHaveBeenCalled());
     expect(launch.launch).not.toHaveBeenCalled();
-    expect((await screen.findByRole("dialog")).textContent).toContain("Add account");
+    expect((await screen.findByRole("dialog")).textContent).toContain("Microsoft sign-in");
   });
 });
 
@@ -304,7 +306,7 @@ describe("when the launch is refused", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     await waitFor(() => expect(accounts.vaultStatus).toHaveBeenCalled());
-    expect((await screen.findByRole("dialog")).textContent).toContain("Add account");
+    expect((await screen.findByRole("dialog")).textContent).toContain("Microsoft sign-in");
   });
 
   it("an account that must sign in again leads to Sign in again for that account", async () => {
@@ -314,10 +316,13 @@ describe("when the launch is refused", () => {
       "acc-ready",
     );
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
-    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("acc-ready"));
-    const dialog = await screen.findByRole("dialog");
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("Sign in again");
     expect(dialog.textContent).toContain("Sign in as Alex with Microsoft.");
+    expect(accounts.signIn).not.toHaveBeenCalled();
+    fireEvent.click(inBrowser);
+    await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("acc-ready"));
   });
 
   it("a locked account store asks for the passphrase and then plays", async () => {
@@ -354,10 +359,10 @@ describe("when the launch is refused", () => {
       ),
     );
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    const inBrowser = await screen.findByRole("button", { name: "Sign in with browser" });
+    expect(screen.getByRole("dialog").textContent).toContain("Sign in as Alex with Microsoft.");
+    fireEvent.click(inBrowser);
     await waitFor(() => expect(accounts.signIn).toHaveBeenCalledWith("acc-ready"));
-    expect((await screen.findByRole("dialog")).textContent).toContain(
-      "Sign in as Alex with Microsoft.",
-    );
   });
 
   it("missing or damaged files go straight to repair through the preparation dialog", async () => {
@@ -425,10 +430,12 @@ describe("when the launch is refused", () => {
 });
 
 describe("verifying files", () => {
-  it("Verify files in the profile menu runs a full verification through the preparation dialog", async () => {
+  it("Verify files in ProfileDialog runs a full verification through the preparation dialog", async () => {
     const { profiles } = await setup();
     fireEvent.click(screen.getByRole("button", { name: /Profile: Survival/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Verify files" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Survival" }));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Verify files" }));
     await waitFor(() =>
       expect(profiles.prepare).toHaveBeenCalledWith("survival", { verify: true }),
     );
@@ -514,5 +521,59 @@ describe("launch problems in Russian", () => {
       expect(pass.disabled).toBe(false);
       expect(document.activeElement).toBe(pass);
     });
+  });
+
+  it("marks hero-stage inert while keeping PlayButton busy during embedLaunching and defers LaunchProblemDialog while embed.active is true", async () => {
+    const embedListeners = new Set<
+      (s: {
+        active: boolean;
+        watching?: boolean;
+        instanceId: string | null;
+        maximized: boolean;
+        closing?: boolean;
+      }) => void
+    >();
+    const emitEmbed = (s: {
+      active: boolean;
+      watching?: boolean;
+      instanceId: string | null;
+      maximized: boolean;
+      closing?: boolean;
+    }) => embedListeners.forEach((l) => l(s));
+    const { launch } = await setup(undefined, {
+      embedStatus: () =>
+        Promise.resolve({ active: false, watching: false, instanceId: null, maximized: false }),
+      onEmbedState: (cb) => {
+        embedListeners.add(cb);
+        return Promise.resolve(() => {
+          embedListeners.delete(cb);
+        });
+      },
+    });
+
+    fireEvent.click(button("Play"));
+    expect(document.querySelector(".hero-stage")?.hasAttribute("inert")).toBe(true);
+    expect(button("Launching…").getAttribute("aria-busy")).toBe("true");
+
+    // Attach framed game ("survival"): dock unmounts and WebView shrinks to 44px strip
+    act(() => {
+      emitEmbed({ active: true, watching: false, instanceId: "survival", maximized: false });
+    });
+
+    // A second background instance crashes while embed.active is true: problem dialog stays deferred
+    act(() => {
+      launch.event({
+        instanceId: "other",
+        state: "stopped",
+        exit: exit("crashed", "java_crash"),
+      });
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Once framed game detaches, the queued LaunchProblemDialog opens cleanly
+    act(() => {
+      emitEmbed({ active: false, watching: false, instanceId: null, maximized: false });
+    });
+    expect((await screen.findByRole("dialog")).textContent).toContain("Minecraft stopped");
   });
 });

@@ -320,6 +320,18 @@ fn client_install_flags(kind: LoaderKind, target: &str) -> Result<Vec<String>, I
     }
 }
 
+fn child_path_str(p: &Path) -> Result<String, InstallError> {
+    path_str(&crate::portable::fsutil::child_compatible_path(p))
+}
+
+fn is_inside_child_compatible(base: &Path, candidate: &Path) -> bool {
+    if is_inside(base, candidate) {
+        return true;
+    }
+    let compat_base = crate::portable::fsutil::child_compatible_path(base);
+    compat_base != base && is_inside(&compat_base, candidate)
+}
+
 pub fn build_installer_command(
     root: &PortableRoot,
     session: &StageSession,
@@ -328,13 +340,14 @@ pub fn build_installer_command(
     kind: LoaderKind,
     sys: &SystemEnv,
 ) -> Result<InstallerCommand, InstallError> {
-    let tmp = path_str(&session.tmp_dir())?;
-    let home = path_str(&session.home_dir())?;
-    let target = path_str(&session.minecraft_dir())?;
-    let sys_root = path_str(&sys.system_root)?;
+    let tmp = child_path_str(&session.tmp_dir())?;
+    let home = child_path_str(&session.home_dir())?;
+    let target = child_path_str(&session.minecraft_dir())?;
+    let sys_root = child_path_str(&sys.system_root)?;
     let flags = client_install_flags(kind, &target)?;
-    let program =
+    let resolved_java =
         crate::runtimes::resolve_cli_java_exe(root, java).map_err(|e| violation(e.to_string()))?;
+    let program = crate::portable::fsutil::child_compatible_path(&resolved_java);
 
     let mut args = vec![
         "-Xms128M".to_owned(),
@@ -346,7 +359,7 @@ pub fn build_installer_command(
         "-Dfile.encoding=UTF-8".to_owned(),
         "-Djava.awt.headless=true".to_owned(),
         "-jar".to_owned(),
-        path_str(installer_jar)?,
+        child_path_str(installer_jar)?,
     ];
     args.extend(flags);
 
@@ -360,8 +373,8 @@ pub fn build_installer_command(
         ("TMPDIR", tmp),
         ("USERPROFILE", home.clone()),
         ("HOME", home),
-        ("APPDATA", path_str(&session.appdata_dir())?),
-        ("LOCALAPPDATA", path_str(&session.localappdata_dir())?),
+        ("APPDATA", child_path_str(&session.appdata_dir())?),
+        ("LOCALAPPDATA", child_path_str(&session.localappdata_dir())?),
     ] {
         env.insert(k.to_owned(), v);
     }
@@ -369,7 +382,7 @@ pub fn build_installer_command(
     let cmd = InstallerCommand {
         program,
         args,
-        cwd: session.base().to_path_buf(),
+        cwd: crate::portable::fsutil::child_compatible_path(session.base()),
         env,
     };
     verify_command(&cmd, root, sys)?;
@@ -384,13 +397,13 @@ pub fn verify_command(
     sys: &SystemEnv,
 ) -> Result<(), InstallError> {
     let r = root.path();
-    if !is_inside(&root.java_runtimes_dir(), &cmd.program) {
+    if !is_inside_child_compatible(&root.java_runtimes_dir(), &cmd.program) {
         return Err(violation(format!(
             "program {} is not a launcher-managed runtime",
             cmd.program.display()
         )));
     }
-    if !is_inside(&root.cache_dir().join(STAGE_PARENT), &cmd.cwd) {
+    if !is_inside_child_compatible(&root.cache_dir().join(STAGE_PARENT), &cmd.cwd) {
         return Err(violation(
             "working directory is not an installer staging directory",
         ));
@@ -402,7 +415,7 @@ pub fn verify_command(
             ));
         }
         let candidate = embedded_path(a);
-        if looks_absolute(candidate) && !is_inside(r, Path::new(candidate)) {
+        if looks_absolute(candidate) && !is_inside_child_compatible(r, Path::new(candidate)) {
             return Err(violation(format!(
                 "argument points outside the launcher folder: {a}"
             )));
@@ -421,12 +434,15 @@ pub fn verify_command(
         }
         if SYSTEM_ENV_KEYS.iter().any(|s| s.eq_ignore_ascii_case(k)) {
             // PATH may hold only the system directory, with no extra entries.
-            if !looks_absolute(v) || !is_inside(&sys.system_root, Path::new(v)) || v.contains(';') {
+            if !looks_absolute(v)
+                || !is_inside_child_compatible(&sys.system_root, Path::new(v))
+                || v.contains(';')
+            {
                 return Err(violation(format!(
                     "environment variable {k} points outside the system folder"
                 )));
             }
-        } else if !looks_absolute(v) || !is_inside(r, Path::new(v)) {
+        } else if !looks_absolute(v) || !is_inside_child_compatible(r, Path::new(v)) {
             return Err(violation(format!(
                 "environment variable {k} must point inside the launcher folder"
             )));
@@ -446,7 +462,7 @@ pub fn verify_command(
                 "environment variable {needed} must be redirected"
             )));
         };
-        if !looks_absolute(v) || !is_inside(r, Path::new(v)) {
+        if !looks_absolute(v) || !is_inside_child_compatible(r, Path::new(v)) {
             return Err(violation(format!(
                 "environment variable {needed} must point inside the launcher folder"
             )));
@@ -464,12 +480,14 @@ impl InstallerCommand {
     /// Builds the process: environment cleared first, then only our explicit variables. On
     /// Windows no console window is created. The caller must have run [`verify_command`].
     pub fn to_process(&self) -> std::process::Command {
+        let program = crate::portable::fsutil::child_compatible_path(&self.program);
+        let cwd = crate::portable::fsutil::child_compatible_path(&self.cwd);
         // portability-allow: the single place installer processes are created; env is scrubbed below
-        let mut c = std::process::Command::new(&self.program);
+        let mut c = std::process::Command::new(program);
         c.env_clear()
             .envs(&self.env)
             .args(&self.args)
-            .current_dir(&self.cwd);
+            .current_dir(cwd);
         {
             use std::os::windows::process::CommandExt;
             c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -1620,5 +1638,51 @@ mod tests {
             Err(InstallError::Violation(_))
         ));
         assert_eq!(fs::read(outside.join("1.21.4.jar")).unwrap(), b"outside");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_root_paths_are_made_child_compatible_for_installer_jvm() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let (d, _root, _java, sys) = setup();
+        let mut long_path = d.path().to_path_buf();
+        while long_path.as_os_str().encode_wide().count() < 252 {
+            long_path.push("portable_segment_for_verbatim_test");
+        }
+        fs::create_dir_all(&long_path).unwrap();
+        let verbatim_root = PortableRoot::at(long_path.canonicalize().unwrap());
+        assert!(verbatim_root.path().to_string_lossy().starts_with(r"\\?\"));
+        verbatim_root.ensure_layout().unwrap();
+
+        let home = verbatim_root.java_runtimes_dir().join("jre-test");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let exe = home.join("bin").join("java.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let java = ManagedJava {
+            id: "jre-test".into(),
+            java_major: 21,
+            exe,
+            home,
+        };
+
+        let session = StageSession::create(&verbatim_root).unwrap();
+        let jar = verbatim_root.cache_dir().join("forge-installer.jar");
+        fs::write(&jar, b"fake-installer").unwrap();
+
+        let cmd = build_installer_command(
+            &verbatim_root,
+            &session,
+            &java,
+            &jar,
+            LoaderKind::Forge,
+            &sys,
+        )
+        .unwrap();
+        assert!(!cmd.program.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!cmd.cwd.to_string_lossy().starts_with(r"\\?\"));
+        assert!(cmd.args.iter().all(|a| !a.contains(r"\\?\")));
+        assert!(cmd.env.values().all(|v| !v.contains(r"\\?\")));
+        assert!(verify_command(&cmd, &verbatim_root, &sys).is_ok());
     }
 }

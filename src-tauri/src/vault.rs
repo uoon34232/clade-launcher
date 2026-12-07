@@ -299,7 +299,7 @@ enum PathPresence {
 
 fn probe_non_link(path: &Path) -> io::Result<PathPresence> {
     match is_link(path) {
-        Ok(true) => Err(io::Error::other("refusing to write vault through a link")),
+        Ok(true) => Err(io::Error::other("refusing to access vault through a link")),
         Ok(false) => Ok(PathPresence::Present),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PathPresence::Absent),
         Err(e) => Err(e),
@@ -450,7 +450,7 @@ fn write_encrypted(
 
 impl Vault {
     pub fn exists(path: &Path) -> bool {
-        path.is_file()
+        fs::symlink_metadata(path).is_ok()
     }
 
     pub fn derive_empty(path: &Path, passphrase: &str) -> Result<Self, VaultError> {
@@ -512,6 +512,12 @@ impl Vault {
     }
 
     pub fn unlock(path: &Path, passphrase: &str) -> Result<Self, VaultError> {
+        if probe_non_link(path)? == PathPresence::Absent {
+            return Err(VaultError::Missing);
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = probe_non_link(parent)?;
+        }
         let bytes = read_bounded(path, MAX_FILE_LEN).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => VaultError::Missing,
             io::ErrorKind::InvalidData => VaultError::BadFormat,
@@ -1136,5 +1142,51 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&p).unwrap(), b"existing");
         assert!(staged.is_file());
+    }
+
+    #[test]
+    fn exists_detects_non_regular_and_dangling_entries_and_unlock_rejects_links() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("absent.bin");
+        assert!(!Vault::exists(&missing));
+
+        // Directory at vault path: `is_file()` is false, but `Vault::exists` must report true so
+        // the UI routes to unlock/recovery rather than trapping in `create_vault` (`AlreadyExists`).
+        let dir_vault = d.path().join("dir-vault.bin");
+        fs::create_dir(&dir_vault).unwrap();
+        assert!(!dir_vault.is_file());
+        assert!(Vault::exists(&dir_vault));
+
+        #[cfg(windows)]
+        {
+            let target_dir = d.path().join("junction-target");
+            fs::create_dir(&target_dir).unwrap();
+            let junc_vault = d.path().join("junc-vault.bin");
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc_vault)
+                .arg(&target_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J failed: {out:?}");
+            assert!(Vault::exists(&junc_vault));
+            let err = Vault::unlock(&junc_vault, PW).unwrap_err();
+            assert!(
+                matches!(err, VaultError::Io(ref e) if e.to_string().contains("link")),
+                "unlock must reject link via probe_non_link: {err:?}"
+            );
+
+            // Break the junction target so `junc_vault.exists()` / `is_file()` are false while
+            // `symlink_metadata` still sees the dangling reparse point.
+            fs::remove_dir(&target_dir).unwrap();
+            assert!(!junc_vault.is_file());
+            assert!(Vault::exists(&junc_vault));
+            let dangling_err = Vault::unlock(&junc_vault, PW).unwrap_err();
+            assert!(
+                matches!(dangling_err, VaultError::Io(ref e) if e.to_string().contains("link")),
+                "unlock must reject dangling link as Io rather than Missing: {dangling_err:?}"
+            );
+            fs::remove_dir(&junc_vault).unwrap();
+        }
     }
 }

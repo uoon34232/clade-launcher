@@ -63,12 +63,7 @@ function isValidBase64Payload(s: string, start: number): boolean {
   return true;
 }
 
-/**
- * The pixel size of an inline skin PNG, read from its header: 64 times a whole factor wide, as
- * tall as wide or (the old format) half as tall. Null when it is not such an image. The head and
- * hat layers are cut out of it with `width / 64` as the scale.
- */
-export function skinSize(dataUri: string): SkinDimensions | null {
+function readPngHeader(dataUri: string): SkinDimensions | null {
   if (!dataUri.startsWith(SKIN_PREFIX)) return null;
   const b64Len = dataUri.length - SKIN_PREFIX.length;
   if (b64Len < 32 || b64Len > MAX_SKIN_BASE64_LEN || b64Len % 4 !== 0) return null;
@@ -85,11 +80,35 @@ export function skinSize(dataUri: string): SkinDimensions | null {
       (bytes.charCodeAt(at + 2) << 8) |
       bytes.charCodeAt(at + 3)) >>>
     0;
-  const w = u32(16);
-  const h = u32(20);
+  return { width: u32(16), height: u32(20) };
+}
+
+/**
+ * The pixel size of an inline skin PNG, read from its header: 64 times a whole factor wide, as
+ * tall as wide or (the old format) half as tall. Null when it is not such an image. The head and
+ * hat layers are cut out of it with `width / 64` as the scale.
+ */
+export function skinSize(dataUri: string): SkinDimensions | null {
+  const size = readPngHeader(dataUri);
+  if (!size) return null;
+  const { width: w, height: h } = size;
   const ok = w >= 64 && w <= 1024 && w % 64 === 0 && (h === w || h * 2 === w);
   if (!ok || !isValidBase64Payload(dataUri, SKIN_PREFIX.length)) return null;
-  return { width: w, height: h };
+  return size;
+}
+
+/**
+ * The pixel size of an inline cape PNG (`64x32` or a whole multiple up to `1024`, `64x64`, or
+ * unpadded `22x17` multiples), read from its header. Null when it is not such an image.
+ */
+export function capeSize(dataUri: string): SkinDimensions | null {
+  const size = readPngHeader(dataUri);
+  if (!size) return null;
+  const { width: w, height: h } = size;
+  const sheet = w >= 64 && w <= 1024 && w % 64 === 0 && (h === w || h * 2 === w);
+  const compact = w >= 22 && w <= 352 && w % 22 === 0 && h * 22 === w * 17;
+  if ((!sheet && !compact) || !isValidBase64Payload(dataUri, SKIN_PREFIX.length)) return null;
+  return size;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
@@ -133,12 +152,17 @@ export interface Cape {
   /** The service's name for the cape, when it gives one. */
   alias: string | null;
   active: boolean;
+  /** Cached inline PNG (`data:image/png;base64,...`) from `textures.minecraft.net`, when ready. */
+  texture?: string | null;
+  /** Pre-parsed pixel dimensions of `texture`, when `texture` is a valid cape PNG. */
+  textureDimensions?: SkinDimensions | null;
 }
 
 /** What the account's Minecraft profile says about its look right now. */
 export interface Appearance {
   /** The model of the active skin; null when the account has no custom skin or it is not reported. */
   skinModel: SkinModel | null;
+  hasCustomSkin: boolean;
   capes: Cape[];
 }
 
@@ -151,10 +175,20 @@ export function parseAppearance(raw: unknown): Appearance {
     if (!isObj(c)) continue;
     const id = str(c.id);
     if (!id || !CAPE_ID.test(id)) continue;
-    capes.push({ id, alias: str(c.alias), active: c.active === true });
+    const rawTexture = str(c.texture);
+    const dimensions = rawTexture ? capeSize(rawTexture) : null;
+    capes.push({
+      id,
+      alias: str(c.alias),
+      active: c.active === true,
+      ...(dimensions && rawTexture ? { texture: rawTexture, textureDimensions: dimensions } : {}),
+    });
   }
+  const skinModel = o.skinVariant === "classic" || o.skinVariant === "slim" ? o.skinVariant : null;
+  const hasCustomSkin = typeof o.hasCustomSkin === "boolean" ? o.hasCustomSkin : skinModel !== null;
   return {
-    skinModel: o.skinVariant === "classic" || o.skinVariant === "slim" ? o.skinVariant : null,
+    skinModel,
+    hasCustomSkin,
     capes,
   };
 }
@@ -168,7 +202,58 @@ export interface VaultStatus {
 
 export type SignInStage = "opening" | "waiting" | "finishing";
 
+export interface DeviceSignInPrompt {
+  userCode: string;
+  verificationUri: string;
+  qrUri: string;
+  expiresIn: number;
+}
+
 const STAGES: readonly string[] = ["opening", "waiting", "finishing"];
+const DEVICE_USER_CODE = /^[A-Z0-9-]{4,24}$/i;
+const DEVICE_HOSTS = new Set([
+  "microsoft.com",
+  "www.microsoft.com",
+  "login.live.com",
+  "login.microsoftonline.com",
+]);
+
+function safeMicrosoftHttpsUrl(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (
+      u.protocol !== "https:" ||
+      u.username !== "" ||
+      u.password !== "" ||
+      u.port !== "" ||
+      u.hash !== "" ||
+      !DEVICE_HOSTS.has(u.hostname.toLowerCase())
+    ) {
+      return null;
+    }
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function parseDevicePrompt(raw: unknown): DeviceSignInPrompt | null {
+  if (!isObj(raw)) return null;
+  const code = str(raw.userCode)?.trim();
+  if (!code || !DEVICE_USER_CODE.test(code) || !/[A-Z0-9]/i.test(code)) return null;
+  const verificationUri = safeMicrosoftHttpsUrl(str(raw.verificationUri));
+  const qrUri = safeMicrosoftHttpsUrl(str(raw.qrUri));
+  if (!verificationUri || !qrUri) return null;
+  const expiresRaw =
+    typeof raw.expiresIn === "number" && Number.isFinite(raw.expiresIn) ? raw.expiresIn : 900;
+  return {
+    userCode: code.toUpperCase(),
+    verificationUri,
+    qrUri,
+    expiresIn: Math.max(60, Math.min(1800, Math.round(expiresRaw))),
+  };
+}
 
 export const accountsApi = {
   list: async () => parseAccounts(await call("list_accounts")),
@@ -183,8 +268,9 @@ export const accountsApi = {
   /** Uploads PNG bytes as the account's skin with the chosen model. The backend checks the image. */
   setSkin: async (id: string, model: SkinModel, png: Uint8Array) =>
     parseAppearance(await call("set_account_skin", { id, variant: model, png: Array.from(png) })),
-  /** Goes back to the account's default skin. */
-  resetSkin: async (id: string) => parseAppearance(await call("reset_account_skin", { id })),
+  /** Switches the arm model of the account's active custom skin. */
+  setSkinModel: async (id: string, model: SkinModel) =>
+    parseAppearance(await call("set_account_skin_variant", { id, variant: model })),
   /** Equips one of the account's own capes, or hides the cape (null). */
   setCape: async (id: string, capeId: string | null) =>
     parseAppearance(await call("set_account_cape", { id, capeId })),
@@ -209,6 +295,13 @@ export const accountsApi = {
   signIn: async (accountId: string | null) =>
     parseAccounts(await call("begin_sign_in", { accountId })),
   /**
+   * Runs Microsoft's official OAuth 2.0 device-code sign-in so the person can scan a QR code on
+   * their phone and approve the sign-in there. Emits `device-sign-in-code` with the QR URL and
+   * one-time code while waiting.
+   */
+  deviceSignIn: async (accountId: string | null) =>
+    parseAccounts(await call("begin_device_sign_in", { accountId })),
+  /**
    * "Start fresh": archives the old encrypted sign-in store (kept inside the Clade folder, never
    * deleted) and makes every account sign in again. Only while the vault is locked, missing or
    * unreadable. Resolves with the updated account list.
@@ -222,6 +315,12 @@ export const accountsApi = {
     listenEvent<unknown>("sign-in-progress", (payload) => {
       if (typeof payload === "string" && STAGES.includes(payload)) callback(payload as SignInStage);
     }),
+  /** Device-code prompt (QR URL + one-time code) for phone sign-in. */
+  onDeviceSignInCode: async (callback: (prompt: DeviceSignInPrompt) => void): Promise<() => void> =>
+    listenEvent<unknown>("device-sign-in-code", (payload) => {
+      const parsed = parseDevicePrompt(payload);
+      if (parsed) callback(parsed);
+    }),
 };
 
 /** The backend finished fetching avatars in the background: list the accounts again. */
@@ -231,5 +330,7 @@ async function onChanged(callback: () => void): Promise<() => void> {
 
 export const accountsEvents = { onChanged };
 
-// `onChanged` is optional for the launcher (tests and previews may not provide it).
-export type AccountsApi = typeof accountsApi & Partial<typeof accountsEvents>;
+// `onChanged` and `setSkinModel` are optional for custom partial test mocks.
+export type AccountsApi = Omit<typeof accountsApi, "setSkinModel"> &
+  Partial<Pick<typeof accountsApi, "setSkinModel">> &
+  Partial<typeof accountsEvents>;

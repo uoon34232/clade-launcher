@@ -9,7 +9,6 @@ import {
   type ErrorInfo,
   type ReactNode,
 } from "react";
-import { XIcon } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   accountsApi,
@@ -140,6 +139,12 @@ type Surface =
 
 const EMPTY: ProfilesSnapshot = { profiles: [], selected: null, totalPlaytimeSeconds: 0 };
 
+function formatUnreadableFolders(names: readonly string[]): string {
+  const clamp = (s: string) => ([...s].length > 28 ? `${[...s].slice(0, 27).join("")}…` : s);
+  const shown = names.slice(0, 3).map(clamp);
+  return names.length > 3 ? `${shown.join(", ")} (+${names.length - 3})` : shown.join(", ");
+}
+
 export function LauncherHome({
   initialUi,
   api = profilesApi,
@@ -149,7 +154,6 @@ export function LauncherHome({
   const t = useT();
   const [snapshot, setSnapshot] = useState<ProfilesSnapshot>(EMPTY);
   const [instancesError, setInstancesError] = useState<string | null>(null);
-  const [folderError, setFolderError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<AccountsSnapshot>(NO_ACCOUNTS);
   // Until the first answer the dock must not claim "sign in" for accounts that simply have not loaded.
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -220,7 +224,7 @@ export function LauncherHome({
   if (surface.kind !== "none" && !mounted[surface.kind]) {
     setMounted((m) => ({ ...m, [surface.kind]: true }));
   }
-  if (problem !== null && !mounted.problem) {
+  if (!embed.active && problem !== null && !mounted.problem) {
     setMounted((m) => ({ ...m, problem: true }));
   }
 
@@ -236,6 +240,47 @@ export function LauncherHome({
     ); // no backend, no profiles: nothing is invented
   }, [api]);
   useEffect(refresh, [refresh]);
+
+  const [reloadPreparingId, setReloadPreparingId] = useState<string | null>(null);
+  const selectedId = snapshot.selected;
+  const selectedReady = snapshot.profiles.find((p) => p.id === selectedId)?.ready ?? true;
+  useEffect(() => {
+    if (!api.prepareStatus || !selectedId || selectedReady || surface.kind === "prepare") {
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void api.prepareStatus(selectedId).then(
+      (res) => {
+        if (cancelled) return;
+        if (res.state !== "preparing") {
+          setReloadPreparingId((cur) => (cur === selectedId ? null : cur));
+          return;
+        }
+        setReloadPreparingId(selectedId);
+        void api
+          .onPrepareProgress((p) => {
+            if (cancelled || p.instanceId !== selectedId) return;
+            if (p.stage === "done") {
+              setReloadPreparingId((cur) => (cur === selectedId ? null : cur));
+              refresh();
+            }
+          })
+          .then(
+            (stop) => {
+              if (cancelled) stop();
+              else unlisten = stop;
+            },
+            () => undefined,
+          );
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [api, selectedId, selectedReady, surface.kind, refresh]);
 
   const refreshAccounts = useCallback(() => {
     const seq = ++accountsSeqRef.current;
@@ -443,7 +488,6 @@ export function LauncherHome({
 
   const select = (id: string) => {
     const seq = ++selectProfileSeqRef.current;
-    setFolderError(null);
     setSnapshot((s) => ({ ...s, selected: id })); // immediate; the backend remembers it in data/settings.json
     api.select(id).catch(() => {
       if (selectProfileSeqRef.current === seq) refresh();
@@ -665,31 +709,13 @@ export function LauncherHome({
           inert={embedLaunching || undefined}
           className="pointer-events-none absolute inset-x-0 bottom-[calc(clamp(1.5rem,6vh,3.5rem)+4.625rem)] flex flex-col items-center gap-2 px-6"
         >
-          {!embed.active && folderError && (
-            <div role="alert" className="launcher-notice dock-rise">
-              <div className="bg-sand/85 text-clay-deep ring-sand-border/60 pointer-events-auto flex max-w-[min(42rem,100%)] items-center gap-3 rounded-2xl px-3.5 py-2 text-[0.8125rem] leading-snug ring-1">
-                <span className="min-w-0 break-words">{folderError}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    playSound("click");
-                    setFolderError(null);
-                  }}
-                  aria-label={t("common.close")}
-                  className="text-graphite hover:text-clay-deep focus-visible:ring-ring cursor-default rounded-md p-1 font-medium outline-hidden transition-colors focus-visible:ring-2"
-                >
-                  <XIcon aria-hidden className="size-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
           {!embed.active && unreadable.length > 0 && (
             <div role="status" className="launcher-notice dock-rise">
               <div className="bg-sand/75 text-graphite ring-graphite/10 pointer-events-auto flex max-w-[min(42rem,100%)] flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-2xl px-3.5 py-2 text-center text-[0.8125rem] leading-snug ring-1">
-                <span className="text-ink-muted min-w-0 break-words">
+                <span className="text-ink-muted line-clamp-2 min-w-0 break-words">
                   {t("profile.unreadableNotice", {
                     count: unreadable.length,
-                    folders: unreadable.join(", "),
+                    folders: formatUnreadableFolders(unreadable),
                   })}
                 </span>
                 <button
@@ -747,28 +773,13 @@ export function LauncherHome({
             selectedProfileId={snapshot.selected}
             onSelectProfile={select}
             onCreateProfile={openCreate}
-            onOpenProfileSettings={() =>
-              selectedProfile && setSurface({ kind: "profile", id: selectedProfile.id })
-            }
-            onOpenProfileFolder={() => {
-              if (!selectedProfile) return;
-              setFolderError(null);
-              void api
-                .openFolder(selectedProfile.id)
-                .catch((e: unknown) => setFolderError(describeError("profile", e)));
-            }}
-            onVerifyProfile={() =>
-              selectedProfile &&
-              setSurface({ kind: "prepare", id: selectedProfile.id, verify: true })
-            }
-            verifyDisabled={run !== undefined || !accountReady}
-            removeDisabled={run !== undefined}
-            onRemoveProfile={() =>
-              selectedProfile && setSurface({ kind: "remove-profile", id: selectedProfile.id })
-            }
+            onManageProfile={(id) => setSurface({ kind: "profile", id })}
             removedCount={removed.length}
             onOpenRemovedProfiles={() => setSurface({ kind: "removed-profiles" })}
-            onPlay={play}
+            onPlay={() => {
+              if (reloadPreparingId && reloadPreparingId === selectedProfile?.id) return;
+              play();
+            }}
             playState={playState}
             onOpenSettings={() => setSurface({ kind: "settings" })}
             entrance={homeEntrance}
@@ -806,10 +817,6 @@ export function LauncherHome({
                 removeDisabled={editingRun !== undefined}
                 onClose={close}
                 onUpdated={setSnapshot}
-                onDuplicated={(next) => {
-                  setSnapshot(next);
-                  if (next.selected) setSurface({ kind: "profile", id: next.selected });
-                }}
                 onVerify={() =>
                   editingProfile &&
                   switchSurface({ kind: "prepare", id: editingProfile.id, verify: true })
@@ -851,7 +858,7 @@ export function LauncherHome({
             )}
             {mounted.problem && (
               <LaunchProblemDialog
-                problem={problem}
+                problem={embed.active ? null : problem}
                 onClose={() => setProblem(null)}
                 onRepair={(id) => {
                   setProblem(null);

@@ -1,12 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { formatPlaytime, profileDetail } from "@/features/launcher/profileUi";
+import { profileDetail } from "@/features/launcher/profileUi";
 import { useT } from "@/lib/i18n";
 import { describeError } from "@/lib/i18n/errors";
 import type { ProfilesApi, ProfilesSnapshot, RemovedProfileSummary } from "@/lib/profiles/api";
 import { playSound } from "@/lib/sound/soundService";
 import { cn } from "@/lib/utils";
-import { Modal, ModalFooter, ModalHeader } from "./Modal";
-import { BUTTON_QUIET, BUTTON_SMALL_SOFT, BUTTON_SOFT } from "./modalStyles";
+import { Modal, ModalHeader } from "./Modal";
+import { BUTTON_SMALL_QUIET, BUTTON_SMALL_SOFT, BUTTON_SOFT } from "./modalStyles";
 
 interface Props {
   open: boolean;
@@ -17,8 +17,8 @@ interface Props {
 }
 
 /**
- * Lists profiles moved to `instances/.removed/` and lets the player restore any of them in one
- * click or open the folder in File Explorer to clean up files manually. Clade never erases files.
+ * Minimalist sheet for profiles moved to `instances/.removed/`: restore in one click or open the
+ * retained folder.
  */
 export function RemovedProfilesDialog({ open, removed, onClose, onRestored, api }: Props) {
   const t = useT();
@@ -125,33 +125,34 @@ export function RemovedProfilesDialog({ open, removed, onClose, onRestored, api 
   };
 
   return (
-    <Modal open={open} onOpenChange={handleOpenChange} size="md" locked={busyFolder !== null}>
-      <ModalHeader
-        title={t("removedProfiles.title")}
-        description={t("removedProfiles.description")}
-      />
-      <div className="mb-5">
+    <Modal
+      open={open}
+      onOpenChange={handleOpenChange}
+      size="sm"
+      className="!px-6 !py-5 sm:max-w-[25rem]"
+      locked={busyFolder !== null}
+    >
+      <ModalHeader title={t("removedProfiles.title")} className="mb-3" />
+      <div className="mb-3">
         {removed.length === 0 ? (
-          <p className="text-ink-muted py-3 text-[0.9375rem]">{t("removedProfiles.empty")}</p>
+          <p className="text-ink-muted py-2 text-[0.875rem]">{t("removedProfiles.empty")}</p>
         ) : (
           <ul
             ref={listRef}
-            className="quiet-scroll divide-graphite/10 border-graphite/10 bg-sand/30 max-h-64 divide-y overflow-y-auto rounded-2xl border forced-colors:border-[CanvasText]"
+            className="quiet-scroll divide-graphite/10 max-h-60 divide-y overflow-y-auto"
           >
             {removed.map((item, index) => {
               const busy = busyFolder === item.folder;
               const nameId = `${listId}-name-${index}`;
-              const detail =
-                item.playtimeSeconds >= 60
-                  ? `${profileDetail(item)} · ${formatPlaytime(item.playtimeSeconds)}`
-                  : profileDetail(item);
               return (
-                <li key={item.folder} className="flex items-center justify-between gap-3 px-4 py-3">
+                <li key={item.folder} className="flex items-center justify-between gap-3 py-2.5">
                   <div className="min-w-0">
                     <p id={nameId} className="text-graphite truncate text-[0.9375rem] font-medium">
                       {item.name}
                     </p>
-                    <p className="text-ink-muted truncate text-[0.8125rem]">{detail}</p>
+                    <p className="text-ink-muted truncate text-[0.8125rem]">
+                      {profileDetail(item)}
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -169,20 +170,22 @@ export function RemovedProfilesDialog({ open, removed, onClose, onRestored, api 
         )}
       </div>
       {error && (
-        <p role="alert" className="text-clay-deep mt-3 text-[0.875rem]">
+        <p role="alert" className="text-clay-deep mb-2 text-[0.8125rem]">
           {error}
         </p>
       )}
-      <ModalFooter>
-        {api.openRemovedFolder && (
+      <div className="border-graphite/10 flex items-center justify-between gap-2 border-t pt-3">
+        {api.openRemovedFolder ? (
           <button
             type="button"
             disabled={busyFolder !== null}
             onClick={openFolder}
-            className={cn(BUTTON_QUIET, "mr-auto px-3")}
+            className={cn(BUTTON_SMALL_QUIET, "-ml-2.5 px-2.5")}
           >
             {t("removedProfiles.openFolder")}
           </button>
+        ) : (
+          <span />
         )}
         <button
           type="button"
@@ -192,11 +195,11 @@ export function RemovedProfilesDialog({ open, removed, onClose, onRestored, api 
             playSound("click");
             close();
           }}
-          className={BUTTON_SOFT}
+          className={cn(BUTTON_SOFT, "min-h-10 rounded-[1rem] px-4 py-1.5 text-[0.875rem]")}
         >
           {t("common.done")}
         </button>
-      </ModalFooter>
+      </div>
     </Modal>
   );
 }

@@ -131,6 +131,8 @@ struct GitHubRelease {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -217,7 +219,14 @@ pub async fn check_with_meta<T: Transport>(
     let latest = releases
         .into_iter()
         .filter(|r| !r.draft)
-        .filter_map(|r| parse_release_tag(&r.tag_name).map(|(tag, ver)| (tag, ver, r.assets)))
+        .filter(|r| current_ver.channel != Channel::Stable || !r.prerelease)
+        .filter_map(|r| {
+            let (tag, ver) = parse_release_tag(&r.tag_name)?;
+            if current_ver.channel == Channel::Stable && ver.channel != Channel::Stable {
+                return None;
+            }
+            Some((tag, ver, r.assets))
+        })
         .max_by(|a, b| a.1.cmp(&b.1));
     Ok(match latest {
         None => (
@@ -451,7 +460,7 @@ mod tests {
         assert_eq!(dto.latest_version.as_deref(), Some("v0.1.0-preview.4"));
 
         // Plain dev `0.1.0` treats `v0.1.0` as stable over previews, yet detects newer minor/patch.
-        let newer = FakeTransport::json(200, r#"[{"tag_name":"v0.2.0-preview.1","draft":false}]"#);
+        let newer = FakeTransport::json(200, r#"[{"tag_name":"v0.2.0","draft":false}]"#);
         let dto = check_with(&newer, "0.1.0").await.unwrap();
         assert_eq!(dto.status, UpdateStatus::UpdateAvailable);
         assert_eq!(dto.current_version, "v0.1.0");
@@ -502,6 +511,54 @@ mod tests {
             .code,
             "offline"
         );
+    }
+
+    #[tokio::test]
+    async fn stable_channel_ignores_prereleases_while_rc_upgrades_to_newer_rc_and_stable() {
+        let mixed = r#"[
+            {"tag_name":"v1.1.0-preview.1","draft":false,"prerelease":true},
+            {"tag_name":"v1.0.2","draft":false,"prerelease":true},
+            {"tag_name":"v1.0.1-rc.1","draft":false,"prerelease":false},
+            {"tag_name":"v1.0.1","draft":false,"prerelease":false}
+        ]"#;
+        let dto = check_with(&FakeTransport::json(200, mixed), "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(dto.status, UpdateStatus::UpdateAvailable);
+        assert_eq!(dto.current_version, "v1.0.0");
+        assert_eq!(dto.latest_version.as_deref(), Some("v1.0.1"));
+
+        let prereleases_only = r#"[
+            {"tag_name":"v1.1.0-preview.1","draft":false,"prerelease":true},
+            {"tag_name":"v1.0.2","draft":false,"prerelease":true},
+            {"tag_name":"v1.0.1-rc.1","draft":false,"prerelease":false}
+        ]"#;
+        let dto_none = check_with(&FakeTransport::json(200, prereleases_only), "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(dto_none.status, UpdateStatus::UpToDate);
+        assert_eq!(dto_none.latest_version, None);
+
+        let rc_step = r#"[
+            {"tag_name":"v1.0.0-rc.2","draft":false,"prerelease":true},
+            {"tag_name":"v1.0.0-rc.1","draft":false,"prerelease":true}
+        ]"#;
+        let dto_rc = check_with(&FakeTransport::json(200, rc_step), "1.0.0-rc.1")
+            .await
+            .unwrap();
+        assert_eq!(dto_rc.status, UpdateStatus::UpdateAvailable);
+        assert_eq!(dto_rc.current_version, "v1.0.0-rc.1");
+        assert_eq!(dto_rc.latest_version.as_deref(), Some("v1.0.0-rc.2"));
+
+        let rc_to_stable = r#"[
+            {"tag_name":"v1.0.0","draft":false,"prerelease":false},
+            {"tag_name":"v1.0.0-rc.2","draft":false,"prerelease":true}
+        ]"#;
+        let dto_ga = check_with(&FakeTransport::json(200, rc_to_stable), "1.0.0-rc.1")
+            .await
+            .unwrap();
+        assert_eq!(dto_ga.status, UpdateStatus::UpdateAvailable);
+        assert_eq!(dto_ga.latest_version.as_deref(), Some("v1.0.0"));
     }
 
     #[test]

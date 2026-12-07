@@ -21,16 +21,6 @@ export const LOADER_NAMES: Readonly<Record<LoaderKind, string>> = {
 export type VersionKind = "release" | "snapshot" | "old_beta" | "old_alpha";
 export type Channel = "recommended" | "stable" | "latest" | "prerelease";
 
-export const MIN_RESOLUTION_WIDTH = 320;
-export const MAX_RESOLUTION_WIDTH = 7680;
-export const MIN_RESOLUTION_HEIGHT = 240;
-export const MAX_RESOLUTION_HEIGHT = 4320;
-
-export interface ProfileResolution {
-  width: number;
-  height: number;
-}
-
 export interface ProfileSummary {
   id: string;
   name: string;
@@ -42,12 +32,6 @@ export interface ProfileSummary {
   /** False until Minecraft (and the loader) are installed, which happens later. */
   ready: boolean;
   playtimeSeconds: number;
-  /** Per-profile memory override in MiB, or null to follow Launcher Settings. */
-  memoryMb?: number | null;
-  /** Custom initial game window resolution, or null for Minecraft's default. */
-  resolution?: ProfileResolution | null;
-  /** Validated extra JVM arguments for this profile. */
-  jvmArgs?: readonly string[];
 }
 
 export interface RemovedProfileSummary {
@@ -129,39 +113,6 @@ const isLoader = (v: unknown): v is LoaderKind =>
 const VERSION_KINDS: readonly string[] = ["release", "snapshot", "old_beta", "old_alpha"];
 const CHANNELS: readonly string[] = ["recommended", "stable", "latest", "prerelease"];
 
-const MAX_JVM_ARGS = 64;
-const MAX_JVM_ARG_LEN = 512;
-
-function parseResolution(raw: unknown): ProfileResolution | null {
-  if (!isObj(raw)) return null;
-  const { width, height } = raw;
-  if (
-    typeof width !== "number" ||
-    typeof height !== "number" ||
-    !Number.isInteger(width) ||
-    !Number.isInteger(height) ||
-    width < MIN_RESOLUTION_WIDTH ||
-    width > MAX_RESOLUTION_WIDTH ||
-    height < MIN_RESOLUTION_HEIGHT ||
-    height > MAX_RESOLUTION_HEIGHT
-  ) {
-    return null;
-  }
-  return { width, height };
-}
-
-function parseJvmArgs(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item === "string" && item.length > 0 && item.length <= MAX_JVM_ARG_LEN) {
-      out.push(item);
-      if (out.length >= MAX_JVM_ARGS) break;
-    }
-  }
-  return out;
-}
-
 export function parseProfiles(raw: unknown): ProfilesSnapshot {
   const o = isObj(raw) ? raw : {};
   const profiles: ProfileSummary[] = [];
@@ -180,12 +131,6 @@ export function parseProfiles(raw: unknown): ProfilesSnapshot {
       loaderVersion: str(p.loaderVersion),
       ready: p.ready === true,
       playtimeSeconds: Math.max(0, num(p.playtimeSeconds)),
-      memoryMb:
-        typeof p.memoryMb === "number" && Number.isFinite(p.memoryMb) && p.memoryMb > 0
-          ? p.memoryMb
-          : null,
-      resolution: parseResolution(p.resolution),
-      jvmArgs: parseJvmArgs(p.jvmArgs),
     });
   }
   const unreadable: string[] = [];
@@ -337,6 +282,20 @@ export function parsePrepareProgress(raw: unknown): PrepareProgress | null {
   };
 }
 
+export interface PrepareStatus {
+  state: "idle" | "preparing" | "failed";
+  error: unknown;
+}
+
+export function parsePrepareStatus(raw: unknown): PrepareStatus {
+  const o = isObj(raw) ? raw : {};
+  const state = o.state === "preparing" || o.state === "failed" ? o.state : "idle";
+  return {
+    state,
+    error: state === "failed" ? (o.error ?? null) : null,
+  };
+}
+
 // ------------------------------------------------------------------ calls
 
 export const profilesApi = {
@@ -352,12 +311,6 @@ export const profilesApi = {
     parseProfiles(await call("create_profile", { request })),
   rename: async (id: string, name: string) =>
     parseProfiles(await call("rename_profile", { id, name })),
-  setMemory: async (id: string, mb: number | null) =>
-    parseProfiles(await call("set_profile_memory", { id, mb })),
-  setResolution: async (id: string, resolution: ProfileResolution | null) =>
-    parseProfiles(await call("set_profile_resolution", { id, resolution })),
-  setJvmArgs: async (id: string, args: readonly string[]) =>
-    parseProfiles(await call("set_profile_jvm_args", { id, args: [...args] })),
   setVersion: async (
     id: string,
     minecraft: string,
@@ -366,7 +319,6 @@ export const profilesApi = {
     parseProfiles(
       await call("set_profile_version", { id, minecraft, loaderVersion: loaderVersion ?? null }),
     ),
-  duplicate: async (id: string) => parseProfiles(await call("duplicate_profile", { id })),
   openFolder: async (id: string): Promise<void> => {
     await call("open_profile_folder", { id });
   },
@@ -380,6 +332,7 @@ export const profilesApi = {
    */
   prepare: async (id: string, options?: { verify?: boolean }) =>
     parseProfiles(await call("prepare_profile", { id, verify: options?.verify === true })),
+  prepareStatus: async (id: string) => parsePrepareStatus(await call("prepare_status", { id })),
   cancelPrepare: async (): Promise<void> => {
     await call("cancel_prepare");
   },
@@ -404,5 +357,8 @@ export const profilesApi = {
     }),
 };
 
-export type ProfilesApi = Omit<typeof profilesApi, "restore" | "openRemovedFolder"> &
-  Partial<Pick<typeof profilesApi, "restore" | "openRemovedFolder">>;
+export type ProfilesApi = Omit<
+  typeof profilesApi,
+  "restore" | "openRemovedFolder" | "prepareStatus"
+> &
+  Partial<Pick<typeof profilesApi, "restore" | "openRemovedFolder" | "prepareStatus">>;

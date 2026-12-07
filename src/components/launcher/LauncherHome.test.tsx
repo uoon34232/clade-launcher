@@ -10,7 +10,7 @@ import type {
   VersionCatalog,
 } from "@/lib/profiles/api";
 import { BackendError } from "@/lib/ipc";
-import { resetUiSettings, saveUiMode } from "@/lib/settings/uiSettings";
+import { resetUiSettings } from "@/lib/settings/uiSettings";
 import { LauncherHome } from "./LauncherHome";
 import { READY_ACCOUNTS, readyAccountsClient } from "@/test/testAccounts";
 
@@ -118,19 +118,7 @@ function makeApi(initial: ProfilesSnapshot) {
     loaderOptions,
     create,
     rename: vi.fn<ProfilesApi["rename"]>(() => Promise.reject(new Error("not used in this test"))),
-    setMemory: vi.fn<ProfilesApi["setMemory"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setResolution: vi.fn<ProfilesApi["setResolution"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    setJvmArgs: vi.fn<ProfilesApi["setJvmArgs"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
     setVersion: vi.fn<ProfilesApi["setVersion"]>(() =>
-      Promise.reject(new Error("not used in this test")),
-    ),
-    duplicate: vi.fn<ProfilesApi["duplicate"]>(() =>
       Promise.reject(new Error("not used in this test")),
     ),
     openFolder: vi.fn<ProfilesApi["openFolder"]>(() => Promise.resolve()),
@@ -521,31 +509,26 @@ describe("total playtime under the subtitle", () => {
 });
 
 describe("Create profile", () => {
-  async function openDialog(api: ReturnType<typeof makeApi>, snapshot?: ProfilesSnapshot) {
+  async function openDialog(api: ReturnType<typeof makeApi>) {
     renderHome(api);
     await flush();
-    void snapshot;
     fireEvent.click(screen.getByRole("button", { name: /Create a profile/ }));
     await waitFor(() => expect(screen.getByRole("dialog")).toBeTruthy());
     await flush();
   }
 
-  it("asks for a name, a Minecraft version and a type, and never mentions loaders for Vanilla", async () => {
+  it("shows Name, Version and one unified loader bar, and never fetches loaders while Vanilla is selected", async () => {
     const api = makeApi(empty);
     await openDialog(api);
     const d = within(dialog());
     expect(d.getByText("New profile")).toBeTruthy();
     expect(d.getByLabelText("Name")).toBeTruthy();
     expect(d.getByRole("radio", { name: "Vanilla" }).getAttribute("aria-checked")).toBe("true");
-    expect(d.getByRole("radio", { name: "Modded" }).getAttribute("aria-checked")).toBe("false");
-    // The loader fields exist but are hidden and inert while Vanilla is selected, and nothing was fetched for them.
-    const reveal = dialog().querySelector(".reveal") as HTMLElement;
-    expect(reveal.dataset.open).toBe("false");
-    expect(reveal.hasAttribute("inert")).toBe(true);
+    expect(d.getByRole("radio", { name: "Fabric" }).getAttribute("aria-checked")).toBe("false");
     expect(api.loaderOptions).not.toHaveBeenCalled();
     // The newest official release is preselected.
     await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Minecraft version" }).textContent).toContain("26.3"),
+      expect(d.getByRole("combobox", { name: "Version" }).textContent).toContain("26.3"),
     );
   });
 
@@ -558,7 +541,7 @@ describe("Create profile", () => {
     await waitFor(() => expect(screen.getByRole("dialog")).toBeTruthy());
     await flush();
     const d = within(dialog());
-    const create = d.getByRole<HTMLButtonElement>("button", { name: "Create profile" });
+    const create = d.getByRole<HTMLButtonElement>("button", { name: "Create" });
     expect(create.disabled).toBe(true);
     const input = d.getByLabelText("Name");
     fireEvent.change(input, { target: { value: "  survival " } });
@@ -575,11 +558,9 @@ describe("Create profile", () => {
     const d = within(dialog());
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "Survival" } });
     await waitFor(() =>
-      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-        false,
-      ),
+      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(false),
     );
-    fireEvent.click(d.getByRole("button", { name: "Create profile" }));
+    fireEvent.click(d.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
     expect(api.create.mock.calls[0][0]).toEqual({
       name: "Survival",
@@ -593,67 +574,32 @@ describe("Create profile", () => {
     ).toBeTruthy();
   });
 
-  it("in Simple mode hides version filters and loader version picker, creating Modded with the recommended loader version", async () => {
+  it("checks compatible loaders when a loader is chosen, disables incompatible ones, and creates with recommended version", async () => {
     const api = makeApi(empty);
     await openDialog(api);
     const d = within(dialog());
     expect(d.queryByRole("radiogroup", { name: "Which versions to list" })).toBeNull();
-    fireEvent.change(d.getByLabelText("Name"), { target: { value: "Simple Modded" } });
-    fireEvent.click(d.getByRole("radio", { name: "Modded" }));
+    expect(d.queryByRole("combobox", { name: "Loader build" })).toBeNull();
 
-    await waitFor(() =>
-      expect(d.getByRole<HTMLButtonElement>("radio", { name: "Fabric" }).disabled).toBe(false),
-    );
-    expect(d.queryByRole("combobox", { name: "Loader version" })).toBeNull();
-
-    fireEvent.click(d.getByRole("radio", { name: "Forge" }));
-    fireEvent.click(d.getByRole("button", { name: "Create profile" }));
-    await waitFor(() => expect(api.create).toHaveBeenCalled());
-    expect(api.create.mock.calls[0][0]).toEqual({
-      name: "Simple Modded",
-      minecraft: "26.3",
-      profile: {
-        type: "modded",
-        loader: "forge",
-        loader_version: { mode: "pinned", version: "54.1.14" },
-      },
-    });
-  });
-
-  it("Modded reveals the loader fields, offers only compatible loaders, and creates with the recommended version", async () => {
-    await saveUiMode("advanced");
-    const api = makeApi(empty);
-    await openDialog(api);
-    const d = within(dialog());
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "Modded" } });
-    fireEvent.click(d.getByRole("radio", { name: "Modded" }));
-
-    const reveal = dialog().querySelector(".reveal") as HTMLElement;
-    expect(reveal.dataset.open).toBe("true");
-    expect(reveal.hasAttribute("inert")).toBe(false);
+    fireEvent.click(d.getByRole("radio", { name: "Fabric" }));
     await waitFor(() => expect(api.loaderOptions).toHaveBeenCalledWith("26.3"));
 
-    // Fabric and Forge are real options; NeoForge has no version and Quilt could not be checked: disabled, with a reason.
+    // NeoForge has status: "none" -> disabled; Quilt has status: "unavailable" -> shows reason when clicked.
     await waitFor(() =>
-      expect(d.getByRole<HTMLButtonElement>("radio", { name: "Fabric" }).disabled).toBe(false),
+      expect(d.getByRole<HTMLButtonElement>("radio", { name: "NeoForge" }).disabled).toBe(true),
     );
     expect(d.getByRole<HTMLButtonElement>("radio", { name: "Forge" }).disabled).toBe(false);
-    expect(d.getByRole<HTMLButtonElement>("radio", { name: "NeoForge" }).disabled).toBe(true);
-    expect(d.getByRole<HTMLButtonElement>("radio", { name: "Quilt" }).disabled).toBe(true);
-    expect(dialog().textContent).toMatch(/NeoForge has no version for 26\.3/);
-    expect(dialog().textContent).toMatch(/Quilt could not be checked/);
-    // The first compatible loader is chosen, with its recommended version.
-    expect(d.getByRole("radio", { name: "Fabric" }).getAttribute("aria-checked")).toBe("true");
-    await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Loader version" }).textContent).toContain("0.19.5"),
-    );
+
+    fireEvent.click(d.getByRole("radio", { name: "Quilt" }));
+    expect(await d.findByText(/Quilt could not be checked/)).toBeTruthy();
+    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(true);
 
     fireEvent.click(d.getByRole("radio", { name: "Forge" }));
     await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Loader version" }).textContent).toContain("54.1.14"),
+      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(false),
     );
-
-    fireEvent.click(d.getByRole("button", { name: "Create profile" }));
+    fireEvent.click(d.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(api.create).toHaveBeenCalled());
     expect(api.create.mock.calls[0][0]).toEqual({
       name: "Modded",
@@ -669,30 +615,6 @@ describe("Create profile", () => {
     ).toBeTruthy();
   });
 
-  it("filters the version list: releases by default, snapshots and historical on request", async () => {
-    await saveUiMode("advanced");
-    const api = makeApi(empty);
-    await openDialog(api);
-    const d = within(dialog());
-    expect(d.getByRole("radio", { name: "Releases" }).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(d.getByRole("radio", { name: "Snapshots" }));
-    await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Minecraft version" }).textContent).toContain(
-        "26.4-snapshot-2",
-      ),
-    );
-    fireEvent.click(d.getByRole("radio", { name: "Historical" }));
-    await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Minecraft version" }).textContent).toContain(
-        "b1.7.3",
-      ),
-    );
-    fireEvent.click(d.getByRole("radio", { name: "Releases" }));
-    await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Minecraft version" }).textContent).toContain("26.3"),
-    );
-  });
-
   it("segmented controls work with the arrow keys", async () => {
     const api = makeApi(empty);
     await openDialog(api);
@@ -700,35 +622,26 @@ describe("Create profile", () => {
     const vanilla = d.getByRole("radio", { name: "Vanilla" });
     vanilla.focus();
     fireEvent.keyDown(vanilla, { key: "ArrowRight" });
-    expect(d.getByRole("radio", { name: "Modded" }).getAttribute("aria-checked")).toBe("true");
-    expect(document.activeElement).toBe(d.getByRole("radio", { name: "Modded" }));
+    expect(d.getByRole("radio", { name: "Fabric" }).getAttribute("aria-checked")).toBe("true");
+    expect(document.activeElement).toBe(d.getByRole("radio", { name: "Fabric" }));
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowLeft" });
     expect(d.getByRole("radio", { name: "Vanilla" }).getAttribute("aria-checked")).toBe("true");
   });
 
-  it("explains an offline saved list, and a backend error on creation stays inline", async () => {
+  it("keeps a backend error on creation inline without closing the dialog", async () => {
     const api = makeApi(empty);
-    api.versionCatalog.mockResolvedValueOnce({
-      ...CATALOG,
-      stale: true,
-      origin: "cache_stale",
-      networkError: "Mojang could not be reached",
-    });
     api.create.mockRejectedValueOnce(
       new BackendError("duplicate", "duplicate_name", { params: { name: "X" } }),
     );
     await openDialog(api);
     const d = within(dialog());
-    expect(await d.findByText(/Offline: using the version list from/)).toBeTruthy();
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "X" } });
     await waitFor(() =>
-      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-        false,
-      ),
+      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(false),
     );
-    fireEvent.click(d.getByRole("button", { name: "Create profile" }));
+    fireEvent.click(d.getByRole("button", { name: "Create" }));
     expect(await d.findByText(/already exists/)).toBeTruthy();
-    expect(screen.getByRole("dialog")).toBeTruthy(); // stays open so the user can fix it
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
   it("cancel closes without creating anything, and reopening starts from a fresh form", async () => {
@@ -748,7 +661,7 @@ describe("Create profile", () => {
     await openDialog(api);
     const d = within(dialog());
     const input = d.getByLabelText("Name");
-    const create = d.getByRole<HTMLButtonElement>("button", { name: "Create profile" });
+    const create = d.getByRole<HTMLButtonElement>("button", { name: "Create" });
 
     fireEvent.change(input, { target: { value: "a".repeat(65) } });
     fireEvent.blur(input);
@@ -774,93 +687,38 @@ describe("Create profile", () => {
       "Could not load the version list. Check your connection and try again.",
     );
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "Survival" } });
-    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-      true,
-    );
+    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(true);
 
     fireEvent.click(d.getByRole("button", { name: "Try again" }));
     await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Minecraft version" }).textContent).toContain("26.3"),
+      expect(d.getByRole("combobox", { name: "Version" }).textContent).toContain("26.3"),
     );
     expect(api.versionCatalog).toHaveBeenCalledTimes(2);
     expect(d.queryByRole("button", { name: "Try again" })).toBeNull();
-    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-      false,
-    );
+    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(false);
   });
 
-  it("shows an empty-list message and keeps submit disabled when no versions match the filter", async () => {
-    await saveUiMode("advanced");
+  it("shows loaderCheckFailed and recovers via Try again when loaderOptions fails", async () => {
     const api = makeApi(empty);
-    api.versionCatalog.mockResolvedValueOnce({
-      ...CATALOG,
-      entries: [CATALOG.entries[1]],
-      latestSnapshot: null,
-    });
-    await openDialog(api);
-    const d = within(dialog());
-    fireEvent.change(d.getByLabelText("Name"), { target: { value: "Snap" } });
-
-    fireEvent.click(d.getByRole("radio", { name: "Snapshots" }));
-    expect(await d.findByText("No versions in this list.")).toBeTruthy();
-    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-      true,
-    );
-  });
-
-  it("shows loaderCheckFailed and blocks submission when loaderOptions fails", async () => {
-    const api = makeApi(empty);
-    api.loaderOptions.mockRejectedValueOnce(new Error("network down"));
+    api.loaderOptions
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce(OPTIONS);
     await openDialog(api);
     const d = within(dialog());
 
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "Modded" } });
-    fireEvent.click(d.getByRole("radio", { name: "Modded" }));
+    fireEvent.click(d.getByRole("radio", { name: "Fabric" }));
 
     expect(
-      await d.findByText("Could not check which loaders fit. Check your connection."),
+      await d.findByText(/Could not check which loaders fit\. Check your connection\./),
     ).toBeTruthy();
-    expect(d.getByRole<HTMLButtonElement>("radio", { name: "Fabric" }).disabled).toBe(true);
-    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create profile" }).disabled).toBe(
-      true,
-    );
-  });
+    expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(true);
 
-  it("allows selecting a non-recommended loader version in Advanced mode and warns on stale loader options", async () => {
-    await saveUiMode("advanced");
-    const api = makeApi(empty);
-    api.loaderOptions.mockResolvedValueOnce(
-      OPTIONS.map((o) => (o.loader === "fabric" ? { ...o, stale: true } : o)),
-    );
-    await openDialog(api);
-    const d = within(dialog());
-
-    fireEvent.change(d.getByLabelText("Name"), { target: { value: "Pinned Fabric" } });
-    fireEvent.click(d.getByRole("radio", { name: "Modded" }));
+    fireEvent.click(d.getByRole("button", { name: "Try again" }));
     await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Loader version" }).textContent).toContain("0.19.5"),
+      expect(d.getByRole<HTMLButtonElement>("button", { name: "Create" }).disabled).toBe(false),
     );
-    expect(d.getByText("Offline: using a saved list of versions.")).toBeTruthy();
-
-    fireEvent.click(d.getByRole("combobox", { name: "Loader version" }));
-    const nonRecommended = await screen.findByRole("option", { name: /0\.18\.0/ });
-    fireEvent.pointerDown(nonRecommended);
-    fireEvent.click(nonRecommended);
-
-    await waitFor(() =>
-      expect(d.getByRole("combobox", { name: "Loader version" }).textContent).toContain("0.18.0"),
-    );
-    fireEvent.click(d.getByRole("button", { name: "Create profile" }));
-    await waitFor(() => expect(api.create).toHaveBeenCalledTimes(1));
-    expect(api.create.mock.calls[0][0]).toEqual({
-      name: "Pinned Fabric",
-      minecraft: "26.3",
-      profile: {
-        type: "modded",
-        loader: "fabric",
-        loader_version: { mode: "pinned", version: "0.18.0" },
-      },
-    });
+    expect(api.loaderOptions).toHaveBeenCalledTimes(2);
   });
 
   it("locks the form and dialog while api.create is in flight", async () => {
@@ -877,7 +735,7 @@ describe("Create profile", () => {
 
     fireEvent.change(d.getByLabelText("Name"), { target: { value: "InFlight" } });
     const submitBtn = await waitFor(() => {
-      const btn = d.getByRole<HTMLButtonElement>("button", { name: "Create profile" });
+      const btn = d.getByRole<HTMLButtonElement>("button", { name: "Create" });
       expect(btn.disabled).toBe(false);
       return btn;
     });
@@ -889,7 +747,6 @@ describe("Create profile", () => {
     expect(d.getByRole<HTMLButtonElement>("radio", { name: "Vanilla" }).disabled).toBe(true);
     expect(d.getByRole<HTMLButtonElement>("button", { name: "Cancel" }).disabled).toBe(true);
 
-    // Escape and duplicate form submissions are ignored while submitting.
     fireEvent.keyDown(dialog(), { key: "Escape" });
     const form = dialog().querySelector("form");
     expect(form).toBeTruthy();
@@ -906,5 +763,53 @@ describe("Create profile", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("reveals snapshots on toggle and lets modded profiles pick a specific loader version", async () => {
+    const api = makeApi(empty);
+    api.loaderOptions.mockResolvedValue([
+      {
+        loader: "fabric",
+        status: "ok",
+        versions: [
+          { version: "0.19.5", channel: "recommended" },
+          { version: "0.19.4", channel: "stable" },
+        ],
+        recommended: "0.19.5",
+        stale: false,
+        error: null,
+      },
+    ]);
+    await openDialog(api);
+    const d = within(dialog());
+
+    const snapBtn = d.getByRole("button", { name: "Snapshots" });
+    expect(snapBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(snapBtn);
+    expect(snapBtn.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.change(d.getByLabelText("Name"), { target: { value: "Custom Fabric" } });
+    fireEvent.click(d.getByRole("radio", { name: "Fabric" }));
+
+    const loaderCombo = await d.findByRole("combobox", { name: "Loader build" });
+    expect(loaderCombo.textContent).toContain("0.19.5 (recommended)");
+
+    fireEvent.click(loaderCombo);
+    const opt = await screen.findByRole("option", { name: "0.19.4" });
+    fireEvent.pointerDown(opt);
+    fireEvent.click(opt);
+
+    fireEvent.click(d.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(api.create).toHaveBeenCalledWith({
+        name: "Custom Fabric",
+        minecraft: "26.3",
+        profile: {
+          type: "modded",
+          loader: "fabric",
+          loader_version: { mode: "pinned", version: "0.19.4" },
+        },
+      }),
+    );
   });
 });

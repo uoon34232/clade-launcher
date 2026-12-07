@@ -1,252 +1,216 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setLocale, t } from "@/lib/i18n";
 import { BackendError } from "@/lib/ipc";
 import { setMotionMode } from "@/lib/motion";
+import * as uiSettings from "@/lib/settings/uiSettings";
 import type { SupportApi } from "@/lib/support/api";
 
 const playSound = vi.fn<(kind: string) => boolean>(() => true);
+let mockSound = { enabled: true, volume: 0.5 };
+const soundListeners = new Set<(s: typeof mockSound) => void>();
+
 vi.mock("@/lib/sound/soundService", () => ({
   playSound: (kind: string) => playSound(kind),
   sound: {
-    getSettings: () => ({ enabled: true, volume: 0.5 }),
-    subscribe: () => () => undefined,
-    setSettings: () => undefined,
+    getSettings: () => ({ ...mockSound }),
+    subscribe: (cb: (s: typeof mockSound) => void) => {
+      soundListeners.add(cb);
+      return () => soundListeners.delete(cb);
+    },
+    setSettings: (patch: Partial<typeof mockSound>) => {
+      mockSound = { ...mockSound, ...patch };
+      soundListeners.forEach((cb) => cb({ ...mockSound }));
+      return mockSound;
+    },
   },
 }));
 
 import { SettingsDialog } from "./SettingsDialog";
 
-function makeSupport(count: number, err?: BackendError): SupportApi {
-  let current = count;
+function makeSupport(overrides: Partial<SupportApi> = {}): SupportApi {
   return {
     openCladeFolder: vi.fn(() => Promise.resolve()),
     openLogsFolder: vi.fn(() => Promise.resolve()),
     exportDiagnostics: vi.fn(() => Promise.resolve({ name: "Clade-Diagnostics-test.zip" })),
-    retiredVaultsCount: vi.fn(() => Promise.resolve(current)),
-    clearRetiredVaults: vi.fn(() => {
-      if (err) return Promise.reject(err);
-      const removed = current;
-      current = 0;
-      return Promise.resolve(removed);
-    }),
+    retiredVaultsCount: vi.fn(() => Promise.resolve(0)),
+    clearRetiredVaults: vi.fn(() => Promise.resolve(0)),
+    checkForUpdates: vi.fn(() =>
+      Promise.resolve({
+        status: "up_to_date" as const,
+        currentVersion: "v0.3.0",
+        latestVersion: "v0.3.0",
+      }),
+    ),
+    ...overrides,
   };
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function supportStatusText(): string {
-  // SupportSection renders the first pre-mounted status live region before the update footer.
-  return screen.getAllByRole("status")[0]?.textContent ?? "";
-}
-
-function clickBackdrop() {
-  const backdrop = document.querySelector<HTMLElement>('[data-slot="dialog-overlay"]');
-  expect(backdrop).not.toBeNull();
-  if (!backdrop) return;
-  fireEvent.pointerDown(backdrop, { button: 0 });
-  fireEvent.mouseDown(backdrop, { button: 0 });
-  fireEvent.click(backdrop, { button: 0 });
-}
-
-beforeEach(() => {
+beforeEach(async () => {
+  mockSound = { enabled: true, volume: 0.5 };
   setLocale("en");
   setMotionMode("off");
+  await uiSettings.resetUiSettings();
   playSound.mockClear();
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  vi.restoreAllMocks();
   setLocale("en");
   setMotionMode("system");
+  await uiSettings.resetUiSettings();
 });
 
-describe("Clearing archived vaults in Settings", () => {
-  it("hides the action when there are no archived vaults and resets a prior count if the check fails", async () => {
-    const emptySupport = makeSupport(0);
-    const { rerender } = render(
-      <SettingsDialog open onOpenChange={vi.fn()} support={emptySupport} />,
-    );
-    await waitFor(() => expect(emptySupport.retiredVaultsCount).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
+describe("Minimalist SettingsDialog", () => {
+  it("renders Language, Theme, Sounds, Memory (+ Auto), Game window, Folder, Update check, More actions, Cat, and Done on one sheet", async () => {
+    const support = makeSupport();
+    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
+    const dialog = screen.getByRole("dialog", { name: t("settings.title") });
 
-    const populatedSupport = makeSupport(2);
-    rerender(<SettingsDialog open onOpenChange={vi.fn()} support={populatedSupport} />);
-    expect(await screen.findByRole("button", { name: "Clear archived vaults (2)" })).toBeTruthy();
+    expect(within(dialog).getByRole("radiogroup", { name: t("settings.language") })).toBeTruthy();
+    const themeGroup = within(dialog).getByRole("radiogroup", { name: t("settings.theme") });
+    expect(within(themeGroup).getByRole("radio", { name: t("settings.theme.auto") })).toBeTruthy();
+    expect(within(themeGroup).getByRole("radio", { name: t("settings.theme.light") })).toBeTruthy();
+    expect(within(themeGroup).getByRole("radio", { name: t("settings.theme.dark") })).toBeTruthy();
 
-    const failingCount: SupportApi = {
-      ...makeSupport(0),
-      retiredVaultsCount: vi.fn(() =>
-        Promise.reject(new BackendError("no backend", "backend_unavailable")),
-      ),
-    };
-    rerender(<SettingsDialog open onOpenChange={vi.fn()} support={failingCount} />);
-    await waitFor(() => expect(failingCount.retiredVaultsCount).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull(),
-    );
+    expect(within(dialog).getByRole("switch", { name: t("settings.soundShort") })).toBeTruthy();
+    expect(within(dialog).getByRole("slider", { name: t("settings.memory.slider") })).toBeTruthy();
+    const autoBtn = within(dialog).getByRole("button", { name: t("settings.memory.autoShort") });
+    expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const windowGroup = within(dialog).getByRole("radiogroup", { name: t("settings.gameWindow") });
+    expect(
+      within(windowGroup).getByRole("radio", { name: t("settings.gameWindow.embed") }),
+    ).toBeTruthy();
+    expect(
+      within(windowGroup).getByRole("radio", { name: t("settings.gameWindow.separate") }),
+    ).toBeTruthy();
+
+    expect(within(dialog).getByRole("button", { name: t("settings.openFolder") })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: t("settings.checkUpdates") })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: t("settings.moreActions") })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: t("settings.cat") })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: t("common.done") })).toBeTruthy();
+
+    expect(within(dialog).queryByRole("combobox")).toBeNull();
+    await waitFor(() => expect(support.retiredVaultsCount).toHaveBeenCalledTimes(1));
   });
 
-  it("asks first, locks Done and blocks Escape/backdrop dismissal, cancels with Keep archives restoring focus, then deletes permanently", async () => {
-    const onOpenChange = vi.fn();
-    const support = makeSupport(2);
-    render(<SettingsDialog open onOpenChange={onOpenChange} support={support} />);
+  it("saves Theme, Memory (+ Auto reset), and Game window changes, rolls back invalid memory, and reports Folder errors in EN and RU", async () => {
+    const themeSpy = vi.spyOn(uiSettings, "saveTheme");
+    const memorySpy = vi.spyOn(uiSettings, "saveMemory");
+    const behaviorSpy = vi.spyOn(uiSettings, "saveBehavior");
+    const openCladeFolder = vi
+      .fn<SupportApi["openCladeFolder"]>()
+      .mockRejectedValueOnce(new BackendError("explorer", "open_failed"))
+      .mockResolvedValueOnce();
+    const support = makeSupport({ openCladeFolder });
 
-    const trigger = await screen.findByRole("button", { name: "Clear archived vaults (2)" });
-    fireEvent.click(trigger);
+    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
 
-    expect(screen.getByRole("alert").textContent).toContain("Delete 2 archived vaults?");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(true);
-    expect(support.clearRetiredVaults).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("radio", { name: "Dark" }));
+    await waitFor(() => expect(themeSpy).toHaveBeenCalledWith("dark"));
 
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    clickBackdrop();
-    expect(onOpenChange).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toContain("Delete 2 archived vaults?");
+    const slider = screen.getByRole<HTMLInputElement>("slider", { name: "Memory for Minecraft" });
+    const autoBtn = screen.getByRole("button", { name: "Auto" });
+    expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(slider.step).toBe("256");
+    fireEvent.change(slider, { target: { value: "6144" } });
+    expect(autoBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.pointerUp(slider);
+    await waitFor(() => expect(memorySpy).toHaveBeenCalledWith(6144));
 
-    fireEvent.click(screen.getByRole("button", { name: "Keep archives" }));
+    // Clicking Auto resets memoryMb back to null
+    fireEvent.click(autoBtn);
+    await waitFor(() => expect(memorySpy).toHaveBeenCalledWith(null));
+    expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Game window segmented control
+    fireEvent.click(screen.getByRole("radio", { name: "Separate" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Clear archived vaults (2)" })).toBeTruthy(),
+      expect(behaviorSpy).toHaveBeenCalledWith({ onLaunch: "keep_open", onExit: "show" }),
     );
-    expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Clear archived vaults (2)" }),
+    fireEvent.click(screen.getByRole("radio", { name: "Inside Clade" }));
+    await waitFor(() =>
+      expect(behaviorSpy).toHaveBeenCalledWith({ onLaunch: "embed", onExit: "show" }),
     );
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(false);
-    expect(support.clearRetiredVaults).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Clear archived vaults (2)" }));
+    memorySpy.mockResolvedValueOnce({
+      ok: false,
+      error: new BackendError("unsafe", "invalid_memory", { params: { min: 1024, max: 12288 } }),
+    });
+    fireEvent.change(slider, { target: { value: "8192" } });
+    fireEvent.keyUp(slider, { key: "ArrowRight" });
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "That amount of memory isn’t safe for this computer. Choose between 1 GB and 12 GB.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Clade folder" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Windows couldn’t open that folder.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Clade folder" }));
+    await waitFor(() => expect(openCladeFolder).toHaveBeenCalledTimes(2));
+
+    act(() => setLocale("ru"));
+    expect(screen.getByRole("dialog", { name: "Настройки" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Авто" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Авто" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("radiogroup", { name: "Окно игры" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Внутри Clade" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Отдельно" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Звуки" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Открыть папку Clade" }).textContent).toBe("Папка");
+  });
+
+  it("handles footer ⋯ support menu: Export diagnostics + Open logs, Delete archived vaults, and Reset settings", async () => {
+    const resetSpy = vi.spyOn(uiSettings, "resetUiSettings");
+    const support = makeSupport({
+      retiredVaultsCount: vi.fn(() => Promise.resolve(2)),
+      clearRetiredVaults: vi.fn(() => Promise.resolve(2)),
+    });
+    mockSound = { enabled: false, volume: 0.2 };
+    await uiSettings.saveTheme("dark");
+
+    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
+    await waitFor(() => expect(support.retiredVaultsCount).toHaveBeenCalledTimes(1));
+
+    // 1. Export diagnostics + Open logs
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Export diagnostics" }));
+    await waitFor(() => expect(support.exportDiagnostics).toHaveBeenCalledTimes(1));
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("Saved Clade-Diagnostics-test.zip.");
+    fireEvent.click(within(status).getByRole("button", { name: "Open logs" }));
+    await waitFor(() => expect(support.openLogsFolder).toHaveBeenCalledTimes(1));
+
+    // 2. Delete archived vaults (2) with confirmation
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete archived vaults (2)" }));
+    expect(
+      screen.getByText(
+        "Delete 2 archived vaults? Active accounts, profiles and worlds stay untouched.",
+      ),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-
     await waitFor(() => expect(support.clearRetiredVaults).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(false);
-    expect(supportStatusText()).toBe("Deleted 2 archived vaults.");
 
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    expect(onOpenChange).toHaveBeenCalledWith(false);
+    // Re-open menu: archived vaults item is gone now that retiredCount is 0
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await screen.findByRole("menuitem", { name: "Export diagnostics" });
+    expect(screen.queryByRole("menuitem", { name: /archived vault/i })).toBeNull();
 
-    onOpenChange.mockClear();
-    clickBackdrop();
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("shows busy state and ignores duplicate submits while clearing vaults", async () => {
-    const pending = deferred<number>();
-    const onOpenChange = vi.fn();
-    const clearRetiredVaults = vi.fn(() => pending.promise);
-    const support: SupportApi = {
-      ...makeSupport(2),
-      clearRetiredVaults,
-    };
-    render(<SettingsDialog open onOpenChange={onOpenChange} support={support} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Clear archived vaults (2)" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-
-    const clearingButton = screen.getByRole<HTMLButtonElement>("button", { name: "Clearing…" });
-    const keepButton = screen.getByRole<HTMLButtonElement>("button", { name: "Keep archives" });
-    expect(clearingButton.disabled).toBe(true);
-    expect(keepButton.disabled).toBe(true);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(true);
-    expect(clearRetiredVaults).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(clearingButton);
-    fireEvent.click(keepButton);
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    clickBackdrop();
-    expect(clearRetiredVaults).toHaveBeenCalledTimes(1);
-    expect(onOpenChange).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toContain("Delete 2 archived vaults?");
-
-    pending.resolve(2);
-    await waitFor(() => expect(supportStatusText()).toBe("Deleted 2 archived vaults."));
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(false);
-  });
-
-  it("surfaces a failure in plain words, re-enables Done, and allows retrying to success", async () => {
-    const clearRetiredVaults = vi
-      .fn<() => Promise<number>>()
-      .mockRejectedValueOnce(new BackendError("ro", "retired_vaults_clear_failed"))
-      .mockResolvedValueOnce(2);
-    const support: SupportApi = {
-      ...makeSupport(2),
-      clearRetiredVaults,
-    };
-    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Clear archived vaults (2)" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toBe(
-        t("error.settings.retired_vaults_clear_failed"),
+    // 3. Reset settings with confirmation
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reset settings" }));
+    expect(
+      screen.getByText(
+        "Reset settings to their defaults? Your profiles, worlds, accounts and playtime stay as they are.",
       ),
-    );
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "Clear archived vaults (2)" }));
-    expect(screen.getByRole("alert").textContent).toContain("Delete 2 archived vaults?");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(true);
-
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(clearRetiredVaults).toHaveBeenCalledTimes(2));
-    expect(supportStatusText()).toBe("Deleted 2 archived vaults.");
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Done" }).disabled).toBe(false);
-  });
-
-  it("falls back to the prior count in the status notice when clearRetiredVaults returns 0", async () => {
-    const support: SupportApi = {
-      ...makeSupport(3),
-      clearRetiredVaults: vi.fn(() => Promise.resolve(0)),
-    };
-    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Clear archived vaults (3)" }));
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-
-    await waitFor(() => expect(supportStatusText()).toBe("Deleted 3 archived vaults."));
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
-  });
-
-  it("re-fetches retiredVaultsCount when reopened", async () => {
-    const retiredVaultsCount = vi
-      .fn<() => Promise<number>>()
-      .mockResolvedValueOnce(0)
-      .mockResolvedValueOnce(2);
-    const support: SupportApi = {
-      ...makeSupport(0),
-      retiredVaultsCount,
-    };
-    const { rerender } = render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-
-    await waitFor(() => expect(retiredVaultsCount).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("button", { name: /Clear archived vaults/ })).toBeNull();
-
-    rerender(<SettingsDialog open={false} onOpenChange={vi.fn()} support={support} />);
-    rerender(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-
-    await waitFor(() => expect(retiredVaultsCount).toHaveBeenCalledTimes(2));
-    expect(await screen.findByRole("button", { name: "Clear archived vaults (2)" })).toBeTruthy();
-  });
-
-  it("is worded in Russian", async () => {
-    setLocale("ru");
-    const support = makeSupport(1);
-    render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: "Удалить архивные хранилища (1)" }));
-    expect(screen.getByRole("alert").textContent).toContain("Удалить 1 архивное хранилище?");
-    fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
-    await waitFor(() => expect(supportStatusText()).toBe("Удалено 1 архивное хранилище."));
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await waitFor(() => expect(resetSpy).toHaveBeenCalledTimes(1));
+    expect(mockSound).toEqual({ enabled: true, volume: 0.5 });
   });
 });

@@ -4,28 +4,28 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type KeyboardEvent,
   type RefObject,
   type SubmitEvent,
 } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import {
   MAX_SKIN_BYTES,
   type AccountsApi,
   type AccountsSnapshot,
   type Appearance,
-  type Cape,
   type SkinModel,
 } from "@/lib/accounts/api";
 import { useT } from "@/lib/i18n";
 import { describeError, errorCode } from "@/lib/i18n/errors";
 import { playSound } from "@/lib/sound/soundService";
 import { cn } from "@/lib/utils";
-import { ModalSection } from "./Modal";
+import { CapeStage } from "./CapePreviewCard";
 import { VaultRecovery } from "./VaultRecovery";
 import { Segmented } from "./Segmented";
 import {
   BUTTON_PRIMARY,
-  BUTTON_SMALL_DANGER,
-  BUTTON_SMALL_GHOST,
+  BUTTON_SMALL_PRIMARY,
   BUTTON_SMALL_QUIET,
   BUTTON_SMALL_SOFT,
   FIELD,
@@ -35,10 +35,9 @@ import {
 type Load =
   { kind: "loading" } | { kind: "ready"; look: Appearance } | { kind: "failed"; error: unknown };
 
-type Busy = "upload" | "reset" | "cape" | null;
+type Busy = "upload" | "model" | "cape" | null;
 
-type PendingCapeFocus =
-  { kind: "equip"; capeId: string } | { kind: "hide"; previousActiveIds: string[] } | null;
+type PendingCapeFocus = { kind: "equip" } | { kind: "hide" } | null;
 
 const SKIN_MODELS = ["classic", "slim"] as const;
 
@@ -49,13 +48,7 @@ interface Props {
   api: AccountsApi;
   /** Disables appearance controls when the parent dialog is locked (such as account removal). */
   disabled?: boolean;
-  /**
-   * The "restore the default skin?" question is showing. Held by the dialog so that Escape and the
-   * backdrop leave it alone, like every other destructive confirmation: only its two buttons answer.
-   */
-  confirmingReset: boolean;
-  setConfirmingReset: (confirming: boolean) => void;
-  /** "Start fresh?" (forgotten passphrase) is showing: held by the dialog, like the question above. */
+  /** "Start fresh?" (forgotten passphrase) is showing: held by the dialog so Escape leaves it alone. */
   setRecovering: (recovering: boolean) => void;
   onVaultReset?: (snapshot: AccountsSnapshot) => void;
   /** Called when an inline vault unlock removes the unlock form so the dialog can keep focus. */
@@ -63,9 +56,8 @@ interface Props {
 }
 
 /**
- * The Skin and Cape sections of the account dialog. Everything here is a request to the Minecraft
- * account itself, made by the backend: the dialog only ever shows what the account's profile
- * reports, and keeps showing it (with a plain sentence) when a change is refused.
+ * Minimalist appearance rows inside AccountDialog: one clean skin row (model pills + Upload skin)
+ * and an open, box-free 3D cape carousel (`‹ [Cape] ›`).
  */
 export function AccountAppearance({
   account,
@@ -73,8 +65,6 @@ export function AccountAppearance({
   cape,
   api,
   disabled = false,
-  confirmingReset,
-  setConfirmingReset,
   setRecovering,
   onVaultReset,
   onUnlockFocus,
@@ -84,6 +74,7 @@ export function AccountAppearance({
   const [model, setModel] = useState<SkinModel>("classic");
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<unknown>(null);
+  const [capeIndex, setCapeIndex] = useState(0);
   const needsSignIn = account.needsSignIn;
   const [prevAccountId, setPrevAccountId] = useState(account.id);
   const [prevApi, setPrevApi] = useState(api);
@@ -97,16 +88,19 @@ export function AccountAppearance({
       setModel("classic");
       setBusy(null);
       setError(null);
+      setCapeIndex(0);
     }
   }
 
   const inFlight = useRef(false);
   const read = useRef(false);
-  const capeList = useRef<HTMLUListElement>(null);
-  const capeEmptyRef = useRef<HTMLParagraphElement>(null);
-  const hideCapeRef = useRef<HTMLButtonElement>(null);
-  const capeButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const placed = useRef(false);
+  const capeEmptyRef = useRef<HTMLParagraphElement>(null);
+  const capeCarouselRef = useRef<HTMLDivElement>(null);
+  const hideCapeRef = useRef<HTMLButtonElement>(null);
+  const equipCapeRef = useRef<HTMLButtonElement>(null);
+  const prevCapeRef = useRef<HTMLButtonElement>(null);
+  const nextCapeRef = useRef<HTMLButtonElement>(null);
   const alive = useRef(true);
   const requestSeq = useRef(0);
   const needsSignInRef = useRef(needsSignIn);
@@ -116,10 +110,10 @@ export function AccountAppearance({
     needsSignIn: boolean;
   } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const skinGroupRef = useRef<HTMLDivElement>(null);
   const uploadButtonRef = useRef<HTMLButtonElement>(null);
   const restoreUploadFocus = useRef(false);
-  const restoreDefaultRef = useRef<HTMLButtonElement>(null);
-  const restoreDefaultFocus = useRef(false);
+  const restoreModelFocus = useRef(false);
   const pendingCapeFocus = useRef<PendingCapeFocus>(null);
   const pendingRetryFocus = useRef(false);
   const retryButtonRef = useRef<HTMLButtonElement>(null);
@@ -142,24 +136,12 @@ export function AccountAppearance({
       inFlight.current = false;
       read.current = false;
       placed.current = false;
-      restoreDefaultFocus.current = false;
+      restoreModelFocus.current = false;
       pendingCapeFocus.current = null;
       pendingRetryFocus.current = false;
     }
     sourceKeyRef.current = { id: account.id, api, needsSignIn };
   }, [account.id, api, needsSignIn]);
-
-  useEffect(() => {
-    if (!confirmingReset && restoreDefaultFocus.current) {
-      if (disabled) {
-        restoreDefaultFocus.current = false;
-        return;
-      }
-      if (busy !== null) return;
-      restoreDefaultFocus.current = false;
-      restoreDefaultRef.current?.focus();
-    }
-  }, [confirmingReset, busy, disabled]);
 
   useEffect(() => {
     if (!restoreUploadFocus.current || busy !== null) return;
@@ -172,35 +154,44 @@ export function AccountAppearance({
   }, [busy, disabled]);
 
   useEffect(() => {
+    if (!restoreModelFocus.current || busy !== null) return;
+    if (disabled) {
+      restoreModelFocus.current = false;
+      return;
+    }
+    restoreModelFocus.current = false;
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) return;
+    skinGroupRef.current
+      ?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]')
+      ?.focus();
+  }, [busy, disabled, model]);
+
+  useEffect(() => {
     const pending = pendingCapeFocus.current;
     if (!pending) return;
     if (disabled) {
       pendingCapeFocus.current = null;
       return;
     }
-    if (busy !== null || confirmingReset || load.kind !== "ready") return;
+    if (busy !== null || load.kind !== "ready") return;
     pendingCapeFocus.current = null;
-    const firstCapeButton =
-      capeList.current?.querySelector<HTMLButtonElement>("button:not(:disabled)") ?? null;
     const fallback =
-      firstCapeButton ?? capeList.current ?? capeEmptyRef.current ?? restoreDefaultRef.current;
-    const anyActive = load.look.capes.some((c) => c.active);
-    let target: HTMLElement | null;
-    if (pending.kind === "equip") {
-      const equipped = load.look.capes.some((c) => c.id === pending.capeId && c.active);
-      const equipBtn = capeButtonRefs.current.get(pending.capeId);
-      const sameBtn = equipBtn && !equipBtn.disabled ? equipBtn : null;
-      target = equipped
-        ? (hideCapeRef.current ?? sameBtn ?? fallback)
-        : (sameBtn ?? (anyActive ? hideCapeRef.current : null) ?? fallback);
-    } else {
-      const prevBtn = pending.previousActiveIds
-        .map((id) => capeButtonRefs.current.get(id))
-        .find((el): el is HTMLButtonElement => el !== undefined && !el.disabled);
-      target = anyActive ? (hideCapeRef.current ?? prevBtn ?? fallback) : (prevBtn ?? fallback);
-    }
+      nextCapeRef.current ??
+      prevCapeRef.current ??
+      capeCarouselRef.current ??
+      capeEmptyRef.current ??
+      uploadButtonRef.current;
+    const sameBtn =
+      equipCapeRef.current && !equipCapeRef.current.disabled ? equipCapeRef.current : null;
+    const hideBtn =
+      hideCapeRef.current && !hideCapeRef.current.disabled ? hideCapeRef.current : null;
+    const target =
+      pending.kind === "equip"
+        ? (hideBtn ?? sameBtn ?? fallback)
+        : (sameBtn ?? hideBtn ?? fallback);
     target?.focus();
-  }, [busy, confirmingReset, disabled, load]);
+  }, [busy, disabled, load]);
 
   useEffect(() => {
     if (!pendingRetryFocus.current || load.kind === "loading") return;
@@ -208,7 +199,7 @@ export function AccountAppearance({
     const activeEl = document.activeElement;
     if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) return;
     if (load.kind === "ready") {
-      (uploadButtonRef.current ?? capeList.current ?? capeEmptyRef.current)?.focus();
+      (uploadButtonRef.current ?? equipCapeRef.current ?? capeEmptyRef.current)?.focus();
     } else if (load.kind === "failed") {
       retryButtonRef.current?.focus();
     }
@@ -217,12 +208,18 @@ export function AccountAppearance({
   const show = useCallback((look: Appearance) => {
     setError(null);
     setLoad({ kind: "ready", look });
-    // The model of the account's skin, when it says; otherwise whatever was last chosen.
     if (look.skinModel) setModel(look.skinModel);
+    if (!placed.current && look.capes.length > 0) {
+      placed.current = true;
+      const activeIdx = look.capes.findIndex((c) => c.active);
+      setCapeIndex(activeIdx >= 0 ? activeIdx : 0);
+    } else {
+      setCapeIndex((prev) => Math.min(prev, Math.max(0, look.capes.length - 1)));
+    }
   }, []);
 
   const reload = useCallback(() => {
-    if (!alive.current || needsSignIn || needsSignInRef.current) return;
+    if (!alive.current || (!skin && !cape) || needsSignIn || needsSignInRef.current) return;
     const seq = ++requestSeq.current;
     setError(null);
     setLoad({ kind: "loading" });
@@ -236,21 +233,19 @@ export function AccountAppearance({
         setLoad({ kind: "failed", error: e });
       },
     );
-  }, [api, account.id, needsSignIn, show]);
+  }, [api, account.id, skin, cape, needsSignIn, show]);
 
   useEffect(() => {
-    // One read per opening, even where React runs the effect twice (development).
-    if (needsSignIn || read.current) return;
+    if ((!skin && !cape) || needsSignIn || read.current) return;
     read.current = true;
-    // reading the account's profile is a request; it has to start when the dialog opens
     reload();
-  }, [needsSignIn, reload]);
+  }, [skin, cape, needsSignIn, reload]);
 
-  /** Runs one change. A second one cannot start while one is running. */
   const change = (
     kind: Exclude<Busy, null>,
     run: () => Promise<Appearance>,
     capeFocus?: PendingCapeFocus,
+    options?: { playClick?: boolean; onError?: () => void },
   ) => {
     if (disabled || inFlight.current) return;
     inFlight.current = true;
@@ -258,35 +253,34 @@ export function AccountAppearance({
     pendingCapeFocus.current = capeFocus ?? null;
     setBusy(kind);
     setError(null);
-    playSound("click");
+    if (options?.playClick !== false) playSound("click");
     run().then(
       (look) => {
         if (!alive.current || seq !== requestSeq.current || needsSignInRef.current) return;
         inFlight.current = false;
         setBusy(null);
-        if (kind === "reset") restoreDefaultFocus.current = true;
         if (kind === "upload") restoreUploadFocus.current = true;
-        setConfirmingReset(false);
+        if (kind === "model") restoreModelFocus.current = true;
         show(look);
       },
       (e: unknown) => {
         if (!alive.current || seq !== requestSeq.current || needsSignInRef.current) return;
         inFlight.current = false;
         setBusy(null);
-        if (kind === "reset") restoreDefaultFocus.current = true;
         if (kind === "upload") restoreUploadFocus.current = true;
-        setConfirmingReset(false);
-        setError(e); // the current look stays exactly as it was
+        if (kind === "model") restoreModelFocus.current = true;
+        options?.onError?.();
+        setError(e);
       },
     );
   };
 
   const onFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    e.target.value = ""; // the same file can be chosen again; the path is never kept
+    e.target.value = "";
     if (!file || disabled || inFlight.current) return;
     if (file.size > MAX_SKIN_BYTES) {
-      setError({ code: "invalid_skin" });
+      setError({ code: "skin_too_large" });
       return;
     }
     change("upload", async () =>
@@ -296,22 +290,34 @@ export function AccountAppearance({
 
   const ready = load.kind === "ready";
   const look = ready ? load.look : null;
-  // With many capes the equipped one may start below the fold of the list: bring it into view once,
-  // inside the list only (the dialog itself does not move), and never again, so rows do not jump
-  // under the pointer after a change.
-  const capeCount = look?.capes.length ?? 0;
-  useEffect(() => {
-    const list = capeList.current;
-    if (placed.current || !list || capeCount === 0) return;
-    placed.current = true;
-    const row = list.querySelector<HTMLElement>("[data-active]");
-    if (row) list.scrollTop = row.offsetTop - (list.clientHeight - row.offsetHeight) / 2;
-  }, [capeCount]);
-  const idle = !disabled && ready && busy === null && !confirmingReset;
-  const active = look?.capes.some((c) => c.active) ?? false;
+  const idle = !disabled && ready && busy === null;
+  const totalCapes = look?.capes.length ?? 0;
+  const safeIndex = totalCapes > 0 ? Math.min(capeIndex, totalCapes - 1) : 0;
+  const currentCape = look && totalCapes > 0 ? look.capes[safeIndex] : null;
+  const currentCapeName = currentCape
+    ? (currentCape.alias ?? t("appearance.capeUnnamed", { n: safeIndex + 1 }))
+    : "";
+  const multiCapes = totalCapes > 1;
+
+  const stepCape = (delta: number) => {
+    if (!multiCapes || !idle) return;
+    playSound("select");
+    setCapeIndex((i) => (i + delta + totalCapes) % totalCapes);
+  };
+
+  const onCarouselKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!multiCapes || !idle) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepCape(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      stepCape(1);
+    }
+  };
 
   const notice =
-    needsSignIn || load.kind === "failed" || error ? (
+    (skin || cape) && (needsSignIn || load.kind === "failed" || error) ? (
       <Notice
         needsSignIn={needsSignIn}
         failure={load.kind === "failed" ? load.error : error}
@@ -333,232 +339,182 @@ export function AccountAppearance({
     ) : null;
 
   return (
-    <>
-      {skin && (
-        <ModalSection title={t("accountModal.skin")} compact>
-          <div className="flex flex-wrap items-center gap-3">
-            <Segmented
-              value={model}
-              onChange={(next) => {
-                playSound("select");
-                setModel(next);
-              }}
-              label={t("accountModal.skinModel")}
-              disabled={!idle}
-              options={SKIN_MODELS.map((m) => ({
-                value: m,
-                label: t(m === "classic" ? "accountModal.skinClassic" : "accountModal.skinSlim"),
-                disabled: !idle,
-              }))}
-            />
-            <input
-              ref={fileInput}
-              type="file"
-              accept="image/png"
-              hidden
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={onFile}
-            />
-            <button
-              ref={uploadButtonRef}
-              type="button"
-              disabled={!idle}
-              className={BUTTON_SMALL_SOFT}
-              onClick={() => {
-                if (idle) {
-                  playSound("click");
-                  fileInput.current?.click();
-                }
-              }}
-            >
-              {busy === "upload" ? t("accountModal.uploading") : t("accountModal.choosePng")}
-            </button>
-          </div>
-          <div>
-            <button
-              ref={restoreDefaultRef}
-              type="button"
-              disabled={!idle}
-              // The same two rows in every language: the model and the upload on the first, this on
-              // its own below, its outline starting at the same left edge as the controls above.
-              className={BUTTON_SMALL_GHOST}
-              onClick={() => {
-                if (idle) {
-                  playSound("click");
-                  setConfirmingReset(true);
-                }
-              }}
-            >
-              {t("accountModal.restoreDefault")}
-            </button>
-          </div>
-          {confirmingReset ? (
-            <div className="flex flex-wrap items-center justify-end gap-3">
-              <p className="text-graphite mr-auto min-w-[14rem] flex-1 text-[0.8125rem]">
-                {t("accountModal.resetConfirm")}
-              </p>
-              <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  autoFocus
-                  disabled={disabled || busy !== null}
-                  className={BUTTON_SMALL_QUIET}
-                  onClick={() => {
-                    if (disabled || busy !== null) return;
-                    playSound("click");
-                    restoreDefaultFocus.current = true;
-                    setConfirmingReset(false);
-                  }}
-                >
-                  {t("accountModal.keepSkin")}
-                </button>
-                <button
-                  type="button"
-                  disabled={disabled || busy !== null}
-                  className={BUTTON_SMALL_DANGER}
-                  onClick={() => change("reset", () => api.resetSkin(account.id))}
-                >
-                  {busy === "reset"
-                    ? t("accountModal.restoring")
-                    : t("accountModal.restoreDefault")}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <p className="text-ink-muted text-[0.8125rem]">{t("accountModal.skinModelNote")}</p>
+    <div className="flex flex-col">
+      {skin && !needsSignIn && (
+        <div
+          ref={skinGroupRef}
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2 pb-3.5",
+            cape && "border-graphite/[0.08] border-b",
           )}
-        </ModalSection>
+        >
+          <Segmented
+            compact
+            value={model}
+            onChange={(next) => {
+              if (next === model || !idle) return;
+              playSound("select");
+              setModel(next);
+              if (look?.hasCustomSkin && api.setSkinModel && next !== look.skinModel) {
+                change("model", () => api.setSkinModel!(account.id, next), undefined, {
+                  playClick: false,
+                  onError: () => {
+                    if (look.skinModel) setModel(look.skinModel);
+                  },
+                });
+              }
+            }}
+            label={t("accountModal.skinModel")}
+            disabled={!idle}
+            options={SKIN_MODELS.map((m) => ({
+              value: m,
+              label: t(
+                m === "classic" ? "accountModal.skinClassicShort" : "accountModal.skinSlimShort",
+              ),
+              disabled: !idle,
+            }))}
+          />
+          <input
+            ref={fileInput}
+            type="file"
+            accept="image/png"
+            hidden
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={onFile}
+          />
+          <button
+            ref={uploadButtonRef}
+            type="button"
+            disabled={!idle}
+            className={BUTTON_SMALL_SOFT}
+            onClick={() => {
+              if (idle) {
+                playSound("click");
+                fileInput.current?.click();
+              }
+            }}
+          >
+            {busy === "upload" ? t("accountModal.uploading") : t("accountModal.uploadSkin")}
+          </button>
+        </div>
       )}
 
       {cape && !needsSignIn && (
-        <ModalSection title={t("accountModal.cape")} compact>
+        <>
           {look === null ? (
             load.kind === "loading" && (
-              <p className="text-ink-muted text-[0.875rem]">{t("appearance.loading")}</p>
+              <div className="flex min-h-[7rem] items-center justify-center py-3">
+                <p className="text-ink-muted text-[0.875rem]">{t("appearance.loading")}</p>
+              </div>
             )
-          ) : look.capes.length === 0 ? (
-            <p
-              ref={capeEmptyRef}
-              tabIndex={-1}
-              className="text-ink-muted text-[0.875rem] outline-hidden"
-            >
-              {t("appearance.noCapes")}
-            </p>
+          ) : !currentCape ? (
+            <div className="py-3">
+              <p
+                ref={capeEmptyRef}
+                tabIndex={-1}
+                className="text-ink-muted text-[0.8125rem] outline-hidden"
+              >
+                {t("appearance.noCapes")}
+              </p>
+            </div>
           ) : (
-            <>
-              <p className="text-ink-muted text-[0.875rem]">{t("accountModal.capeAvailable")}</p>
-              {/* One quiet surface: the capes (they scroll when there are many), and the way to hide
-                  the cape as its footer, always in view. */}
-              <div className="bg-sand/30 ring-graphite/10 overflow-hidden rounded-[0.9rem] ring-1 forced-colors:border forced-colors:border-[CanvasText]">
-                <ul
-                  ref={capeList}
-                  tabIndex={-1}
-                  className="quiet-scroll divide-graphite/10 relative max-h-[15.25rem] divide-y overflow-y-auto outline-hidden"
+            <div
+              ref={capeCarouselRef}
+              tabIndex={-1}
+              data-cape-carousel=""
+              onKeyDown={onCarouselKeyDown}
+              className="flex items-center justify-between gap-2 py-2.5 outline-hidden"
+            >
+              {multiCapes ? (
+                <button
+                  ref={prevCapeRef}
+                  type="button"
+                  disabled={!idle}
+                  aria-label={t("appearance.prevCape")}
+                  onClick={() => stepCape(-1)}
+                  className={cn(
+                    BUTTON_SMALL_QUIET,
+                    "grid size-8 shrink-0 place-items-center rounded-xl p-0",
+                  )}
                 >
-                  {look.capes.map((c, i) => (
-                    <CapeRow
-                      key={c.id}
-                      cape={c}
-                      name={c.alias ?? t("appearance.capeUnnamed", { n: i + 1 })}
-                      disabled={!idle}
-                      buttonRef={(el) => {
-                        if (el) capeButtonRefs.current.set(c.id, el);
-                        else capeButtonRefs.current.delete(c.id);
-                      }}
-                      onEquip={() =>
-                        change("cape", () => api.setCape(account.id, c.id), {
-                          kind: "equip",
-                          capeId: c.id,
-                        })
-                      }
-                    />
-                  ))}
-                </ul>
-                {active && (
-                  <div className="border-graphite/10 flex justify-end border-t px-1.5 py-1">
+                  <ChevronLeft className="size-4" aria-hidden="true" />
+                </button>
+              ) : (
+                <span className="size-8 shrink-0" aria-hidden="true" />
+              )}
+
+              <div className="flex min-w-0 items-center gap-3.5">
+                <CapeStage key={currentCape.id} cape={currentCape} name={currentCapeName} />
+                <div className="flex min-w-[7.25rem] flex-col items-start gap-2">
+                  <p
+                    className="text-graphite max-w-[8.5rem] truncate font-serif text-[1.125rem] leading-tight font-normal tracking-[-0.015em]"
+                    title={currentCapeName}
+                  >
+                    {currentCapeName}
+                  </p>
+                  {currentCape.active ? (
                     <button
                       ref={hideCapeRef}
                       type="button"
+                      data-equipped-badge=""
                       disabled={!idle}
-                      className={BUTTON_SMALL_QUIET}
                       onClick={() =>
-                        change("cape", () => api.setCape(account.id, null), {
-                          kind: "hide",
-                          previousActiveIds: look.capes.filter((c) => c.active).map((c) => c.id),
+                        change("cape", () => api.setCape(account.id, null), { kind: "hide" })
+                      }
+                      className={cn(
+                        BUTTON_SMALL_QUIET,
+                        "-ml-2.5 min-h-8 rounded-lg px-2.5 py-1 text-[0.8125rem]",
+                      )}
+                    >
+                      {t("appearance.equippedRemove")}
+                    </button>
+                  ) : (
+                    <button
+                      ref={equipCapeRef}
+                      type="button"
+                      disabled={!idle}
+                      aria-label={t("appearance.equipNamed", { name: currentCapeName })}
+                      className={BUTTON_SMALL_PRIMARY}
+                      onClick={() =>
+                        change("cape", () => api.setCape(account.id, currentCape.id), {
+                          kind: "equip",
                         })
                       }
                     >
-                      {t("appearance.hideCape")}
+                      {t("appearance.equip")}
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
-            </>
+
+              {multiCapes ? (
+                <button
+                  ref={nextCapeRef}
+                  type="button"
+                  disabled={!idle}
+                  aria-label={t("appearance.nextCape")}
+                  onClick={() => stepCape(1)}
+                  className={cn(
+                    BUTTON_SMALL_QUIET,
+                    "grid size-8 shrink-0 place-items-center rounded-xl p-0",
+                  )}
+                >
+                  <ChevronRight className="size-4" aria-hidden="true" />
+                </button>
+              ) : (
+                <span className="size-8 shrink-0" aria-hidden="true" />
+              )}
+            </div>
           )}
-        </ModalSection>
+        </>
       )}
+
       {notice}
-    </>
+    </div>
   );
 }
 
-function CapeRow({
-  cape,
-  name,
-  disabled,
-  buttonRef,
-  onEquip,
-}: {
-  cape: Cape;
-  name: string;
-  disabled: boolean;
-  buttonRef?: (el: HTMLButtonElement | null) => void;
-  onEquip: () => void;
-}) {
-  const t = useT();
-  return (
-    <li
-      data-active={cape.active ? "" : undefined}
-      className={cn(
-        "flex min-h-11 items-center gap-3 py-1.5 pr-1.5 pl-3.5 text-[0.875rem]",
-        cape.active && "bg-clay/10",
-      )}
-    >
-      <span
-        aria-hidden
-        className={cn(
-          "size-2 shrink-0 rounded-full forced-colors:border forced-colors:border-[ButtonText]",
-          cape.active ? "bg-clay forced-colors:bg-[Highlight]" : "bg-graphite/15",
-        )}
-      />
-      <span
-        className={cn("text-graphite min-w-0 flex-1 truncate", cape.active && "font-medium")}
-        title={name}
-      >
-        {name}
-      </span>
-      {cape.active ? (
-        <span className="text-clay-deep shrink-0 px-3 text-[0.8125rem] font-medium">
-          {t("appearance.equipped")}
-        </span>
-      ) : (
-        <button
-          ref={buttonRef}
-          type="button"
-          disabled={disabled}
-          aria-label={t("appearance.equipNamed", { name })}
-          className={BUTTON_SMALL_QUIET}
-          onClick={onEquip}
-        >
-          {t("appearance.equip")}
-        </button>
-      )}
-    </li>
-  );
-}
-
-/** One sentence about why the look cannot be read or changed, with the way forward when there is one. */
 function Notice({
   needsSignIn,
   failure,
@@ -622,7 +578,7 @@ function Notice({
 
   if (needsSignIn) {
     return (
-      <p role="alert" className="text-clay-deep text-[0.875rem]">
+      <p role="alert" className="text-clay-deep py-1 text-[0.875rem]">
         {t("appearance.needsSignIn")}
       </p>
     );
@@ -639,7 +595,7 @@ function Notice({
       () => {
         if (!alive.current || seq !== unlockSeq.current) return;
         pendingPassFocus.current = false;
-        setPass(""); // the passphrase is never kept
+        setPass("");
         setBusy(false);
         onUnlocked();
       },
@@ -655,8 +611,8 @@ function Notice({
   };
 
   return (
-    <div className="flex flex-col gap-2">
-      <p role="alert" className="text-clay-deep text-[0.875rem]">
+    <div className="mt-1 flex flex-col gap-2">
+      <p role="alert" className="text-clay-deep text-[0.8125rem]">
         {describeError("appearance", failure)}
       </p>
       {locked ? (
@@ -666,7 +622,6 @@ function Notice({
           disabled={disabled || busy}
           onAsking={onAsking}
           onReset={(snap) => {
-            // Every account has to sign in again now; the dialog's own state follows from the list.
             pendingPassFocus.current = false;
             setPass("");
             setUnlockError(null);
@@ -675,8 +630,8 @@ function Notice({
         >
           {(recoveryLink) => (
             <>
-              <form onSubmit={unlock} className="flex flex-wrap items-end gap-3" noValidate>
-                <div className="flex min-w-[12rem] flex-1 flex-col gap-1.5">
+              <form onSubmit={unlock} className="flex flex-wrap items-end gap-2.5" noValidate>
+                <div className="flex min-w-[11rem] flex-1 flex-col gap-1">
                   <label htmlFor="appearance-unlock" className={LABEL}>
                     {t("common.passphrase")}
                   </label>
@@ -691,13 +646,16 @@ function Notice({
                     onChange={(e) => setPass(e.target.value)}
                     aria-invalid={unlockError ? true : undefined}
                     aria-describedby={unlockError ? "appearance-unlock-error" : undefined}
-                    className={FIELD}
+                    className={cn(FIELD, "h-10")}
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={disabled || busy || pass.length === 0}
-                  className={BUTTON_PRIMARY}
+                  className={cn(
+                    BUTTON_PRIMARY,
+                    "min-h-10 rounded-[1rem] px-4 py-1.5 text-[0.875rem]",
+                  )}
                 >
                   {busy ? t("common.working") : t("common.unlock")}
                 </button>
@@ -705,7 +663,7 @@ function Notice({
                   <p
                     id="appearance-unlock-error"
                     role="alert"
-                    className="text-clay-deep w-full text-[0.875rem]"
+                    className="text-clay-deep w-full text-[0.8125rem]"
                   >
                     {unlockError}
                   </p>
@@ -716,7 +674,8 @@ function Notice({
           )}
         </VaultRecovery>
       ) : (
-        errorCode(failure) !== "invalid_skin" && (
+        errorCode(failure) !== "invalid_skin" &&
+        errorCode(failure) !== "skin_too_large" && (
           <div>
             <button
               ref={retryButtonRef}

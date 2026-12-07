@@ -22,7 +22,6 @@ const TOKEN: &str = "FAKE-MC-ACCESS-TOKEN-do-not-leak";
 
 const PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
 const SKINS: &str = "https://api.minecraftservices.com/minecraft/profile/skins";
-const SKIN_ACTIVE: &str = "https://api.minecraftservices.com/minecraft/profile/skins/active";
 const CAPE_ACTIVE: &str = "https://api.minecraftservices.com/minecraft/profile/capes/active";
 
 const PNG_IEND: &[u8; 12] = b"\0\0\0\0IEND\xae\x42\x60\x82";
@@ -360,7 +359,7 @@ fn variants_use_the_services_spelling() {
 #[test]
 fn every_official_endpoint_is_https_on_the_minecraft_services_host_and_allowed() {
     let policy = DownloadPolicy::new(DEFAULT_ALLOWED_HOSTS);
-    for path in [PROFILE_PATH, SKINS_PATH, ACTIVE_SKIN_PATH, ACTIVE_CAPE_PATH] {
+    for path in [PROFILE_PATH, SKINS_PATH, ACTIVE_CAPE_PATH] {
         let url = Url::parse(&format!("https://{SERVICE_HOST}{path}")).unwrap();
         assert!(policy.check(&url).is_ok(), "{path}");
     }
@@ -414,32 +413,134 @@ async fn a_bad_skin_never_reaches_the_network() {
 }
 
 #[tokio::test]
-async fn resetting_the_skin_is_one_delete_without_a_body() {
+async fn set_skin_variant_posts_json_with_validated_textures_url() {
     let env = Env::new();
     env.t
-        .reply(SKIN_ACTIVE, 200, profile_json(RAW_A, &classic(), ""));
-    env.service().reset_skin("a").await.unwrap();
+        .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKINS, 200, profile_json(RAW_A, &slim(), ""));
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p.skin_variant, Some(SkinVariant::Slim));
     let calls = env.t.calls();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0].0, calls[0].1.as_str()), (Method::Get, PROFILE));
+    assert_eq!((calls[1].0, calls[1].1.as_str()), (Method::Post, SKINS));
+    let ct = &calls[1].2.iter().find(|h| h.0 == "Content-Type").unwrap().1;
+    assert_eq!(ct, "application/json");
+    let body: Value = serde_json::from_str(&calls[1].3).unwrap();
+    assert_eq!(body["variant"], "slim");
     assert_eq!(
-        (calls[0].0, calls[0].1.as_str()),
-        (Method::Delete, SKIN_ACTIVE)
+        body["url"],
+        "https://textures.minecraft.net/texture/0123456789abcdef0123456789abcdef0123456789abcdef"
     );
-    assert_eq!(calls[0].3, "");
 }
 
 #[tokio::test]
-async fn a_bare_success_is_followed_by_one_read_never_a_second_change() {
+async fn set_skin_variant_is_noop_when_matching_or_when_no_trusted_custom_skin() {
+    // Already matching variant -> idempotent no-op (avoids Mojang rate limit)
     let env = Env::new();
-    env.t.reply(SKIN_ACTIVE, 204, "");
+    env.t.reply(PROFILE, 200, profile_json(RAW_A, &slim(), ""));
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p.skin_variant, Some(SkinVariant::Slim));
+    assert_eq!(env.calls(), vec![(Method::Get, PROFILE.to_owned())]);
+
+    // No active custom skin (`skin_url` is None) -> clean no-op
+    let env = Env::new();
     env.t.reply(PROFILE, 200, profile_json(RAW_A, "", ""));
-    let p = env.service().reset_skin("a").await.unwrap();
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
     assert_eq!(p.skin_variant, None);
+    assert_eq!(env.calls(), vec![(Method::Get, PROFILE.to_owned())]);
+
+    // Untrusted texture host -> clean no-op, never echoed back to Mojang
+    let env = Env::new();
+    let untrusted = r#"{"id":"s1","state":"ACTIVE","url":"https://evil.example/texture/0123456789abcdef0123456789abcdef","variant":"CLASSIC"}"#;
+    env.t
+        .reply(PROFILE, 200, profile_json(RAW_A, untrusted, ""));
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p.skin_variant, Some(SkinVariant::Classic));
+    assert_eq!(env.calls(), vec![(Method::Get, PROFILE.to_owned())]);
+}
+
+#[tokio::test]
+async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() {
+    // 204 bare success -> reads updated profile once
+    let env = Env::new();
+    env.t
+        .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKINS, 204, "");
+    env.t.reply(PROFILE, 200, profile_json(RAW_A, &slim(), ""));
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p.skin_variant, Some(SkinVariant::Slim));
     assert_eq!(
         env.calls(),
         vec![
-            (Method::Delete, SKIN_ACTIVE.to_owned()),
-            (Method::Get, PROFILE.to_owned())
+            (Method::Get, PROFILE.to_owned()),
+            (Method::Post, SKINS.to_owned()),
+            (Method::Get, PROFILE.to_owned()),
+        ]
+    );
+
+    // 401 on POST -> refreshes once and retries POST once with fresh token
+    let env = Env::new();
+    env.t
+        .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKINS, 401, r#"{"error":"expired"}"#);
+    script_refresh(&env.t, "FRESH-VARIANT-TOKEN", RAW_A);
+    env.t.reply(SKINS, 200, profile_json(RAW_A, &slim(), ""));
+    let p = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p.skin_variant, Some(SkinVariant::Slim));
+    let skin_calls: Vec<_> = env
+        .t
+        .calls()
+        .into_iter()
+        .filter(|(_, u, _, _)| u == SKINS)
+        .collect();
+    assert_eq!(skin_calls.len(), 2);
+    assert!(skin_calls[1]
+        .2
+        .iter()
+        .any(|(k, v)| k == "Authorization" && v == "Bearer FRESH-VARIANT-TOKEN"));
+
+    // 429 rate limit -> RateLimited, never retried
+    let env = Env::new();
+    env.t
+        .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKINS, 429, r#"{"error":"TooManyRequests"}"#);
+    let err = env
+        .service()
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProfileServiceError::RateLimited);
+    assert_eq!(err.code(), "rate_limited");
+    assert_eq!(
+        env.calls(),
+        vec![
+            (Method::Get, PROFILE.to_owned()),
+            (Method::Post, SKINS.to_owned()),
         ]
     );
 }
@@ -886,37 +987,37 @@ async fn a_rejected_cached_token_forces_one_refresh_and_retries_once_with_the_fr
 async fn a_non_empty_corrupt_or_foreign_200_on_change_fails_without_falling_back_to_read() {
     // 200 with corrupt body -> BadResponse, no fallback GET /minecraft/profile
     let env = Env::new();
-    env.t.reply(SKIN_ACTIVE, 200, "<html>corrupt</html>");
+    env.t.reply(CAPE_ACTIVE, 200, "<html>corrupt</html>");
     env.t.reply(PROFILE, 200, profile_json(RAW_A, "", ""));
-    let e = env.service().reset_skin("a").await.unwrap_err();
+    let e = env.service().set_cape("a", None).await.unwrap_err();
     assert!(matches!(e, ProfileServiceError::BadResponse(_)));
-    assert_eq!(env.calls(), vec![(Method::Delete, SKIN_ACTIVE.to_owned())]);
+    assert_eq!(env.calls(), vec![(Method::Delete, CAPE_ACTIVE.to_owned())]);
 
     // 200 with another account's UUID -> BadResponse, no fallback GET /minecraft/profile
     let env = Env::new();
     env.t.reply(
-        SKIN_ACTIVE,
+        CAPE_ACTIVE,
         200,
         profile_json("0000000000004000800000000000b002", "", ""),
     );
     env.t.reply(PROFILE, 200, profile_json(RAW_A, "", ""));
-    let e = env.service().reset_skin("a").await.unwrap_err();
+    let e = env.service().set_cape("a", None).await.unwrap_err();
     assert_eq!(
         e,
         ProfileServiceError::BadResponse("another profile answered")
     );
-    assert_eq!(env.calls(), vec![(Method::Delete, SKIN_ACTIVE.to_owned())]);
+    assert_eq!(env.calls(), vec![(Method::Delete, CAPE_ACTIVE.to_owned())]);
 
     // 200 with whitespace-only body -> treated as bare success and reads current profile once
     let env = Env::new();
-    env.t.reply(SKIN_ACTIVE, 200, "  \r\n ");
+    env.t.reply(CAPE_ACTIVE, 200, "  \r\n ");
     env.t.reply(PROFILE, 200, profile_json(RAW_A, "", ""));
-    let p = env.service().reset_skin("a").await.unwrap();
+    let p = env.service().set_cape("a", None).await.unwrap();
     assert_eq!(p.skin_variant, None);
     assert_eq!(
         env.calls(),
         vec![
-            (Method::Delete, SKIN_ACTIVE.to_owned()),
+            (Method::Delete, CAPE_ACTIVE.to_owned()),
             (Method::Get, PROFILE.to_owned())
         ]
     );
@@ -1112,7 +1213,10 @@ async fn the_exact_account_is_used_and_no_other_ready_account_is_substituted() {
     let env = Env::new();
     env.mark_reauth("a");
     assert_eq!(
-        env.service().reset_skin("a").await.unwrap_err(),
+        env.service()
+            .set_skin_variant("a", SkinVariant::Slim)
+            .await
+            .unwrap_err(),
         ProfileServiceError::NeedsSignIn
     );
     assert!(
@@ -1179,8 +1283,13 @@ async fn the_token_is_only_ever_sent_to_the_minecraft_services_host() {
     env.service().set_cape("a", None).await.unwrap();
 
     env.t
-        .reply(SKIN_ACTIVE, 200, profile_json(RAW_A, "", &capes));
-    env.service().reset_skin("a").await.unwrap();
+        .reply(PROFILE, 200, profile_json(RAW_A, &slim(), &capes));
+    env.t
+        .reply(SKINS, 200, profile_json(RAW_A, &classic(), &capes));
+    env.service()
+        .set_skin_variant("a", SkinVariant::Classic)
+        .await
+        .unwrap();
 
     // Forced refresh exercises Microsoft/Xbox endpoints and login_with_xbox
     env.t.reply(PROFILE, 401, r#"{"error":"expired"}"#);
@@ -1291,8 +1400,18 @@ fn the_wire_format_for_the_interface_has_no_urls_and_no_tokens() {
     assert_eq!(
         json,
         format!(
-            r#"{{"skinVariant":"slim","capes":[{{"id":"{CAPE_1}","alias":"Migrator","active":true}}]}}"#
+            r#"{{"skinVariant":"slim","hasCustomSkin":true,"capes":[{{"id":"{CAPE_1}","alias":"Migrator","active":true}}]}}"#
         )
     );
     assert!(!json.contains("textures.minecraft.net") && !json.contains("http"));
+
+    let default_skin = parse_profile(profile_json(RAW_A, "", "").as_bytes()).unwrap();
+    let default_json = serde_json::to_string(&crate::appearance_cmd::AppearanceDto::from_profile(
+        &default_skin,
+    ))
+    .unwrap();
+    assert_eq!(
+        default_json,
+        r#"{"skinVariant":null,"hasCustomSkin":false,"capes":[]}"#
+    );
 }

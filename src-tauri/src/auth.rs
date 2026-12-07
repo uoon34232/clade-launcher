@@ -32,8 +32,8 @@ use crate::accounts::{AccountMeta, AccountStatus, ReauthReason};
 use crate::accounts_api::{AccountsDto, AccountsState};
 use crate::coded_error::CodedError;
 use crate::ms_auth::{
-    authorize_url, complete_chain, exchange_code, random_token, refresh_ms, AuthError, JavaProfile,
-    McSession, Pkce, Secret,
+    authorize_url, complete_chain, exchange_code, poll_device_code, random_token, refresh_ms,
+    request_device_code, AuthError, DevicePoll, JavaProfile, McSession, Pkce, Secret,
 };
 use crate::net::{HttpFetcher, Transport};
 use crate::profiles::now_unix;
@@ -41,6 +41,8 @@ use crate::vault::{AccountSecrets, Vault, VaultError};
 
 /// How long the browser sign-in may take before the launcher gives up listening.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
+/// Upper bound on how long a phone / device-code sign-in may wait (Microsoft issues 15-minute codes).
+pub const DEVICE_SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// A cached Minecraft token this close to expiry is refreshed instead of used.
 const TOKEN_MARGIN_SECS: i64 = 300;
 /// Longest lifetime accepted for a cached or newly issued Minecraft access token (24 hours).
@@ -55,6 +57,7 @@ const MAX_LOOPBACK_CONNS: usize = 16;
 /// How long sign-in or a refresh waits for a decorative avatar download before answering without it.
 const SKIN_WAIT: Duration = Duration::from_secs(3);
 pub const PROGRESS_EVENT: &str = "sign-in-progress";
+pub const DEVICE_CODE_EVENT: &str = "device-sign-in-code";
 
 // ------------------------------------------------------------------------------ callback
 
@@ -438,6 +441,108 @@ where
     progress(Stage::Finishing);
     let finish = async {
         let tokens = exchange_code(t, &redirect, &code, &pkce.verifier).await?;
+        let refresh = tokens
+            .refresh
+            .ok_or(AuthError::BadResponse("no refresh token"))?;
+        let (session, profile) = complete_chain(t, &tokens.access).await?;
+        Ok(SignedIn {
+            refresh,
+            session,
+            profile,
+        })
+    };
+    tokio::select! {
+        r = finish => r,
+        () = cancel.notified() => Err(AuthError::Cancelled),
+    }
+}
+
+/// Non-secret prompt emitted to the frontend so the user can scan the QR code or enter the one-time
+/// code on their phone (`device-sign-in-code`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSignInPromptDto {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub qr_uri: String,
+    pub expires_in: u64,
+}
+
+/// Runs one phone / device-code sign-in end to end. Cancellable at every step.
+pub async fn device_sign_in<T: Transport>(
+    t: &T,
+    on_prompt: impl FnOnce(DeviceSignInPromptDto),
+    progress: impl Fn(Stage),
+    cancel: &Notify,
+    max_wait: Duration,
+) -> Result<SignedIn, AuthError> {
+    device_sign_in_with_sleep(t, on_prompt, progress, cancel, max_wait, tokio::time::sleep).await
+}
+
+async fn device_sign_in_with_sleep<T, S, SFut>(
+    t: &T,
+    on_prompt: impl FnOnce(DeviceSignInPromptDto),
+    progress: impl Fn(Stage),
+    cancel: &Notify,
+    max_wait: Duration,
+    mut pause: S,
+) -> Result<SignedIn, AuthError>
+where
+    T: Transport,
+    S: FnMut(Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    progress(Stage::Opening);
+    let flow = tokio::select! {
+        r = request_device_code(t) => r?,
+        () = cancel.notified() => return Err(AuthError::Cancelled),
+    };
+
+    let wait = Duration::from_secs(flow.expires_in).min(max_wait);
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut interval_secs = flow.interval;
+    on_prompt(DeviceSignInPromptDto {
+        user_code: flow.user_code.clone(),
+        verification_uri: flow.verification_uri.clone(),
+        qr_uri: flow.qr_uri.clone(),
+        expires_in: wait.as_secs(),
+    });
+    progress(Stage::Waiting);
+
+    let mut transient_failures = 0u32;
+    let tokens = loop {
+        tokio::select! {
+            biased;
+            () = cancel.notified() => return Err(AuthError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => return Err(AuthError::TimedOut),
+            () = pause(Duration::from_secs(interval_secs)) => {}
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.notified() => return Err(AuthError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => return Err(AuthError::TimedOut),
+            r = poll_device_code(t, &flow.device_code) => r,
+        };
+
+        match outcome {
+            Ok(DevicePoll::Pending) => {
+                transient_failures = 0;
+            }
+            Ok(DevicePoll::SlowDown) => {
+                transient_failures = 0;
+                interval_secs = interval_secs.saturating_add(5).min(60);
+            }
+            Ok(DevicePoll::Tokens(tokens)) => break tokens,
+            Err(AuthError::Offline) if transient_failures < 2 => {
+                transient_failures += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    progress(Stage::Finishing);
+    let finish = async {
         let refresh = tokens
             .refresh
             .ok_or(AuthError::BadResponse("no refresh token"))?;
@@ -1167,6 +1272,21 @@ pub async fn begin_sign_in(
         })
 }
 
+#[tauri::command]
+pub async fn begin_device_sign_in(
+    app: AppHandle,
+    auth: State<'_, AuthState>,
+    accounts: State<'_, AccountsState>,
+    account_id: Option<String>,
+) -> Result<AccountsDto, SignInError> {
+    run_device_sign_in(&app, &auth, &accounts, account_id)
+        .await
+        .map_err(|e| {
+            tracing::info!(code = e.code(), "device sign-in did not complete");
+            SignInError::from(e)
+        })
+}
+
 fn persist_signed_in(
     auth: &AuthState,
     accounts: &AccountsState,
@@ -1192,25 +1312,56 @@ pub(crate) fn cancel_sign_in_with(auth: &AuthState) {
     }
 }
 
+async fn claim_sign_in_slot<'a>(
+    auth: &'a AuthState,
+) -> Result<(Arc<Notify>, RunGuard<'a>), AuthError> {
+    if lock(&auth.vault).is_none() {
+        return Err(AuthError::VaultLocked);
+    }
+    let cancel = Arc::new(Notify::new());
+    for attempt in 0..50 {
+        {
+            let mut running = lock(&auth.running);
+            if running.is_none() {
+                auth.sign_in_cancelled.store(false, Ordering::SeqCst);
+                *running = Some(cancel.clone());
+                return Ok((cancel, RunGuard(&auth.running)));
+            }
+            if !auth.sign_in_cancelled.load(Ordering::SeqCst) || attempt == 49 {
+                return Err(AuthError::InProgress);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if lock(&auth.vault).is_none() {
+            return Err(AuthError::VaultLocked);
+        }
+    }
+    Err(AuthError::InProgress)
+}
+
+async fn finish_signed_in_account(
+    auth: &AuthState,
+    accounts: &AccountsState,
+    signed: &SignedIn,
+    reauth_for: Option<&str>,
+) -> Result<AccountsDto, AuthError> {
+    persist_signed_in(auth, accounts, signed, reauth_for, now_unix())?;
+    tracing::info!("signed in a Minecraft Java account");
+    // The avatar is cosmetic: noting and fetching the skin can never fail the sign-in.
+    accounts.record_skin(&signed.profile.uuid, signed.profile.skin_url.as_deref());
+    accounts.sync_pending_skins(SKIN_WAIT).await; // briefly; whatever is not done finishes later
+    accounts
+        .list()
+        .map_err(|e| AuthError::Storage(e.to_string()))
+}
+
 async fn run_sign_in(
     app: &AppHandle,
     auth: &AuthState,
     accounts: &AccountsState,
     reauth_for: Option<String>,
 ) -> Result<AccountsDto, AuthError> {
-    if lock(&auth.vault).is_none() {
-        return Err(AuthError::VaultLocked);
-    }
-    let cancel = Arc::new(Notify::new());
-    {
-        let mut running = lock(&auth.running);
-        if running.is_some() {
-            return Err(AuthError::InProgress);
-        }
-        auth.sign_in_cancelled.store(false, Ordering::SeqCst);
-        *running = Some(cancel.clone());
-    }
-    let _guard = RunGuard(&auth.running);
+    let (cancel, _guard) = claim_sign_in_slot(auth).await?;
 
     let t = transport(auth)?;
     let loopback = Loopback::bind().await?;
@@ -1242,14 +1393,31 @@ async fn run_sign_in(
     }
     let signed = signed?;
 
-    persist_signed_in(auth, accounts, &signed, reauth_for.as_deref(), now_unix())?;
-    tracing::info!("signed in a Minecraft Java account");
-    // The avatar is cosmetic: noting and fetching the skin can never fail the sign-in.
-    accounts.record_skin(&signed.profile.uuid, signed.profile.skin_url.as_deref());
-    accounts.sync_pending_skins(SKIN_WAIT).await; // briefly; whatever is not done finishes later
-    accounts
-        .list()
-        .map_err(|e| AuthError::Storage(e.to_string()))
+    finish_signed_in_account(auth, accounts, &signed, reauth_for.as_deref()).await
+}
+
+async fn run_device_sign_in(
+    app: &AppHandle,
+    auth: &AuthState,
+    accounts: &AccountsState,
+    reauth_for: Option<String>,
+) -> Result<AccountsDto, AuthError> {
+    let (cancel, _guard) = claim_sign_in_slot(auth).await?;
+    let t = transport(auth)?;
+    let signed = device_sign_in(
+        t,
+        |prompt| {
+            let _ = app.emit(DEVICE_CODE_EVENT, prompt);
+        },
+        |stage| {
+            let _ = app.emit(PROGRESS_EVENT, stage);
+        },
+        &cancel,
+        DEVICE_SIGN_IN_WAIT,
+    )
+    .await?;
+
+    finish_signed_in_account(auth, accounts, &signed, reauth_for.as_deref()).await
 }
 
 #[tauri::command]
@@ -2558,5 +2726,66 @@ mod tests {
         assert!(matches!(res, Err(AuthError::Cancelled)));
         assert!(e.accounts.load().unwrap().accounts.is_empty());
         assert_eq!(lock(&auth.vault).as_ref().unwrap().account_ids().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn device_sign_in_handles_pending_slow_down_completion_and_cancellation() {
+        let t = FakeTransport::new();
+        let device_endpoint = ENDPOINTS[7];
+        t.reply(
+            device_endpoint,
+            200,
+            r#"{"device_code":"DEV-SECRET-1","user_code":"ABCD1234","verification_uri":"https://www.microsoft.com/link","expires_in":300,"interval":5}"#,
+        );
+        t.reply(TOKEN, 400, r#"{"error":"authorization_pending"}"#);
+        t.reply(TOKEN, 400, r#"{"error":"slow_down"}"#);
+        script_ok(&t, "PHONE-REFRESH", "PhonePlayer", UUID_RAW);
+
+        let stages = Mutex::new(Vec::new());
+        let prompts = Mutex::new(Vec::new());
+        let pauses = Mutex::new(Vec::new());
+        let cancel = Notify::new();
+        let signed = device_sign_in_with_sleep(
+            &t,
+            |p| prompts.lock().unwrap().push(p),
+            |s| stages.lock().unwrap().push(s),
+            &cancel,
+            DEVICE_SIGN_IN_WAIT,
+            |d| {
+                pauses.lock().unwrap().push(d.as_secs());
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(signed.profile.name, "PhonePlayer");
+        assert_eq!(signed.refresh.expose(), "PHONE-REFRESH");
+        assert_eq!(*pauses.lock().unwrap(), vec![5, 5, 10]);
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![Stage::Opening, Stage::Waiting, Stage::Finishing]
+        );
+        {
+            let emitted = prompts.lock().unwrap();
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].user_code, "ABCD1234");
+            assert_eq!(emitted[0].qr_uri, "https://www.microsoft.com/link");
+        }
+
+        // Cancellation stops polling immediately.
+        t.reply(
+            device_endpoint,
+            200,
+            r#"{"device_code":"DEV-SECRET-2","user_code":"WXYZ9876","verification_uri":"https://www.microsoft.com/link","expires_in":300,"interval":5}"#,
+        );
+        let cancel2 = Arc::new(Notify::new());
+        let notify = Arc::clone(&cancel2);
+        let task = tokio::spawn(async move {
+            device_sign_in(&t, |_| {}, |_| {}, &cancel2, DEVICE_SIGN_IN_WAIT).await
+        });
+        tokio::task::yield_now().await;
+        notify.notify_one();
+        assert!(matches!(task.await.unwrap(), Err(AuthError::Cancelled)));
     }
 }

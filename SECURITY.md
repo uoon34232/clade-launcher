@@ -1,15 +1,15 @@
 # Security Policy
 
-Clade Launcher is still in pre-release development. Security issues are taken seriously, especially those involving authentication, credentials, portable storage, downloads, archive extraction, process launching, or update integrity.
+Security issues in Clade Launcher are taken seriously, especially those involving authentication, credentials, portable storage, downloads, archive extraction, process launching, or update integrity.
 
 ## Supported versions
 
-Clade is in pre-release (`0.x`). Security fixes are applied to `main` and shipped in the latest preview release; older pre-releases are not maintained separately.
+Security fixes are applied to `main` and shipped in the latest `1.0.x` stable release; pre-`1.0` releases are no longer maintained.
 
-| Version                             | Supported |
-| ----------------------------------- | --------- |
-| `0.2.x` (latest preview) and `main` | Yes       |
-| Older pre-releases                  | No        |
+| Version                     | Supported |
+| --------------------------- | --------- |
+| `1.0.x` (latest) and `main` | Yes       |
+| `< 1.0.0`                   | No        |
 
 ## Reporting a vulnerability
 

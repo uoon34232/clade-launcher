@@ -1292,12 +1292,12 @@ async fn memory_snapshot_clamps_heap_down_when_commit_or_physical_ram_is_tight()
 }
 
 #[tokio::test]
-async fn default_memory_mb_sets_global_heap_and_yields_to_profile_memory() {
+async fn default_memory_mb_sets_global_heap_and_ignores_legacy_manifest_overrides() {
     let (w, id) = prepared("1.21.4", Era::Modern).await;
     let a = accounts(&w);
     let sys = SystemEnv::from_process();
 
-    // Without a profile override, default_memory_mb wins over automatic 4096 MiB on 16 GiB.
+    // Global default_memory_mb wins over automatic 4096 MiB on 16 GiB.
     let global_mem = plan_launch(
         &w.root,
         &FakeTransport::new(),
@@ -1317,11 +1317,18 @@ async fn default_memory_mb_sets_global_heap_and_yields_to_profile_memory() {
     .unwrap();
     assert_eq!(global_mem.command.args[0], "-Xmx6144M");
 
-    // A profile-specific memory setting beats default_memory_mb.
-    InstanceStore::new(&w.root)
-        .set_memory(&id, Some(3_072))
-        .unwrap();
-    let profile_mem = plan_launch(
+    // Legacy on-disk `instance.json` fields (`memory_mb`, `resolution`, `jvm_args`,
+    // `extra_jvm_args`) load cleanly and never silently override global Settings.
+    let manifest_path = InstanceStore::new(&w.root).dirs(&id).manifest_file();
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    raw["memory_mb"] = json!(3_072);
+    raw["resolution"] = json!({ "width": 800, "height": 600 });
+    raw["jvm_args"] = json!(["-Xmx2048M", "-XX:+UseStringDeduplication"]);
+    raw["extra_jvm_args"] = json!(["-XX:+UseStringDeduplication"]);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let after_legacy = plan_launch(
         &w.root,
         &FakeTransport::new(),
         &a.vault,
@@ -1338,25 +1345,33 @@ async fn default_memory_mb_sets_global_heap_and_yields_to_profile_memory() {
     )
     .await
     .unwrap();
-    assert_eq!(profile_mem.command.args[0], "-Xmx3072M");
+    assert_eq!(after_legacy.command.args[0], "-Xmx6144M");
+    assert!(
+        !after_legacy
+            .command
+            .args
+            .iter()
+            .any(|arg| arg == "--width" || arg == "--height"),
+        "legacy resolution must not apply: {:?}",
+        after_legacy.command.args
+    );
+    assert!(
+        !after_legacy
+            .command
+            .args
+            .iter()
+            .any(|arg| arg.contains("UseStringDeduplication") || arg == "-Xmx2048M"),
+        "legacy JVM overrides must not apply: {:?}",
+        after_legacy.command.args
+    );
 }
 
 #[tokio::test]
-async fn embed_resolution_overrides_profile_resolution_for_launch_command() {
+async fn embed_resolution_sets_game_dimensions_only_when_embedding() {
     let sys = SystemEnv::from_process();
     let (w, id) = prepared("1.21.4", Era::Modern).await;
     let a = accounts(&w);
-    InstanceStore::new(&w.root)
-        .set_resolution(
-            &id,
-            Some(Resolution {
-                width: 800,
-                height: 600,
-            }),
-        )
-        .unwrap();
 
-    // Without an embed override, the profile's own configured resolution is emitted.
     let standalone = plan_launch(
         &w.root,
         &FakeTransport::new(),
@@ -1375,16 +1390,15 @@ async fn embed_resolution_overrides_profile_resolution_for_launch_command() {
     .await
     .unwrap();
     assert!(
-        standalone
+        !standalone
             .command
             .args
-            .windows(4)
-            .any(|pair| pair == ["--width", "800", "--height", "600"]),
-        "expected profile resolution --width 800 --height 600 in args: {:?}",
+            .iter()
+            .any(|arg| arg == "--width" || arg == "--height"),
+        "standalone launch should use default game dimensions: {:?}",
         standalone.command.args
     );
 
-    // With an embed override, embed_resolution replaces the profile's configured resolution.
     let embedded = plan_launch(
         &w.root,
         &FakeTransport::new(),
@@ -1414,13 +1428,38 @@ async fn embed_resolution_overrides_profile_resolution_for_launch_command() {
         "expected --width 1280 --height 676 in args: {:?}",
         embedded.command.args
     );
-    assert!(
-        !embedded
-            .command
-            .args
-            .windows(4)
-            .any(|pair| pair == ["--width", "800", "--height", "600"]),
-        "embed resolution must override profile resolution: {:?}",
-        embedded.command.args
+}
+
+#[test]
+fn reattached_output_tail_and_cap_stay_bounded_and_preserve_context() {
+    let w = world("1.21.4", Era::Modern);
+    let out_dir = crate::game_session::output_dir(&w.root);
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_file = out_dir.join("long-session.out");
+
+    let mut oversized = vec![b'x'; crate::game_session::OUTPUT_LIMIT_BYTES as usize];
+    oversized.extend_from_slice(b"\n[main/INFO]: tick 9998\n[main/ERROR]: fatal before cap\n");
+    fs::write(&out_file, &oversized).unwrap();
+
+    let mut carry = Vec::new();
+    cap_reattached_output(&w.root, &out_file, &mut carry);
+    assert_eq!(
+        fs::metadata(&out_file).unwrap().len(),
+        0,
+        "oversized .out file must be truncated once above OUTPUT_LIMIT_BYTES"
     );
+    assert!(
+        carry.iter().any(|l| l.contains("fatal before cap")),
+        "tail lines before truncation must be preserved in carry: {carry:?}"
+    );
+
+    fs::write(
+        &out_file,
+        b"[main/ERROR]: java.lang.OutOfMemoryError: Java heap space\n",
+    )
+    .unwrap();
+    let merged = merge_output_tail(carry, read_output_tail(&w.root, &out_file));
+    assert!(merged.len() <= MAX_TAIL_LINES);
+    assert!(merged.iter().any(|l| l.contains("fatal before cap")));
+    assert!(merged.iter().any(|l| l.contains("OutOfMemoryError")));
 }

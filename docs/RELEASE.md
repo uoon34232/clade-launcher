@@ -4,7 +4,7 @@ This document is the operating procedure for producing a portable Windows releas
 tooling does, what a person must supply, how to abort, and what still has to be verified by hand. It is not
 user documentation.
 
-Current public builds are **Preview** releases (`0.x`): unsigned portable ZIPs. Nothing in this pipeline publishes
+Public builds are open-source, unsigned portable ZIPs (`1.0.x` stable releases, plus optional `-rc.N` / `-preview.N` pre-release tags). Nothing in this pipeline publishes
 anything by itself. A tag creates a **draft** GitHub release; a person reviews it and publishes it, or deletes it.
 
 ## 1. Release model
@@ -127,12 +127,12 @@ Design notes:
   `src-tauri/tauri.conf.json` and the `clade-launcher` entry of `src-tauri/Cargo.lock`
   (`node scripts/release/check-versions.mjs`, also run by normal CI).
 - A release tag is `vX.Y.Z`, optionally followed by `-preview`, `-preview.N` or `-rc.N`. The `X.Y.Z` of the tag must
-  equal the version in the files (`0.1.0` was the first preview; `0.2.0` is the current preview)
+  equal the version in the files (`1.0.0` is the first stable release, following the `0.1.0` and `0.2.0` previews)
   (the executable's version resource is numeric, so the suffix lives only in the tag).
 - A tagged release also requires a non-empty `## [X.Y.Z]` section in `CHANGELOG.md`; that section becomes the
   release notes.
-- A tag with a suffix, and any `0.x` release, is created as a **pre-release**. Every release is created as a
-  **draft**.
+- A tag with a suffix, and any `0.x` release, is created as a **pre-release**; a plain `v1.0.0` tag is created as a
+  **stable** release (and is visible to the stable-channel in-app updater). Every release is created as a **draft**.
 - The tagged commit must be reachable from `main`.
 
 ## 4. Procedure
@@ -141,7 +141,7 @@ Design notes:
    WebView2 pin is configured (section 2). Merge through a normal pull request; the required CI checks must pass.
 2. Update local `main`, and check the dry run (section 7) on your machine.
 3. Create the tag **on the merge commit on `main`** and push only that tag:
-   `git tag -a v0.1.0-preview -m "Clade Launcher 0.1.0 Preview"` then `git push origin v0.1.0-preview`.
+   `git tag -a v1.0.0 -m "Clade Launcher 1.0.0"` then `git push origin v1.0.0`.
 4. The `Release` workflow runs: tag, versions and changelog agree and the commit is on `main`; the pinned WebView2
    runtime is fetched and verified; the same gates as CI run (`pnpm check`, `cargo fmt`, `clippy`, `cargo test`,
    Playwright); the production Tauri build; notices; the ZIP; allowlist validation; the smoke test; then a **draft**
@@ -192,7 +192,7 @@ Without the approved WebView2 pin you can still exercise everything except the r
 ```powershell
 pnpm install --frozen-lockfile
 ./scripts/package-portable.ps1 -WithoutWebView2 -OutDir dist-portable
-./scripts/smoke-test-package.ps1 -Zip dist-portable/Clade-Launcher-Portable-NO-WEBVIEW2.zip -ExpectedVersion 0.2.0 -WithoutWebView2
+./scripts/smoke-test-package.ps1 -Zip dist-portable/Clade-Launcher-Portable-NO-WEBVIEW2.zip -ExpectedVersion 1.0.0 -WithoutWebView2
 ```
 
 That produces `Clade-Launcher-Portable-NO-WEBVIEW2.zip`: a differently named development package that uses the
@@ -205,7 +205,7 @@ Tests: `pnpm exec vitest run scripts` (also part of `pnpm check`).
 
 - **A run fails before the draft is created**: nothing was published. Fix the cause and either re-run the failed
   workflow or delete the tag and push a corrected one:
-  `git push origin :refs/tags/v0.1.0-preview` and `git tag -d v0.1.0-preview`, then tag again on the right commit.
+  `git push origin :refs/tags/v1.0.0` and `git tag -d v1.0.0`, then tag again on the right commit.
 - **A draft exists but should not be released**: delete the draft release in GitHub (Releases), then delete the tag as
   above. A draft is not visible to the public.
 - **A release was published and is wrong**: mark it as a draft again or delete it, delete the tag, and say so in the

@@ -105,6 +105,9 @@ pub struct CapeDto {
     pub id: String,
     pub alias: Option<String>,
     pub active: bool,
+    /// Cached inline PNG (`data:image/png;base64,...`) from `textures.minecraft.net`, when ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -112,6 +115,7 @@ pub struct CapeDto {
 pub struct AppearanceDto {
     /// "classic" or "slim" when the service names the active skin's model.
     pub skin_variant: Option<&'static str>,
+    pub has_custom_skin: bool,
     pub capes: Vec<CapeDto>,
 }
 
@@ -119,6 +123,11 @@ impl AppearanceDto {
     pub fn from_profile(p: &MinecraftProfile) -> Self {
         Self {
             skin_variant: p.skin_variant.map(SkinVariant::form_value),
+            has_custom_skin: p
+                .skin_url
+                .as_deref()
+                .and_then(crate::skin::parse_texture)
+                .is_some(),
             capes: p
                 .capes
                 .iter()
@@ -126,6 +135,7 @@ impl AppearanceDto {
                     id: c.id.as_str().to_owned(),
                     alias: c.alias.clone(),
                     active: c.active,
+                    texture: None,
                 })
                 .collect(),
         }
@@ -161,16 +171,19 @@ fn done(op: &'static str, r: &Result<MinecraftProfile, ProfileServiceError>) {
     }
 }
 
-/// Everything after a successful change: avatar, event, answer.
+/// Everything after a successful change: avatar, cape textures, event, answer.
 async fn finish(
     app: &AppHandle,
     accounts: &AccountsState,
     profile: &MinecraftProfile,
 ) -> AppearanceDto {
     note_skin(accounts, profile);
-    accounts.sync_pending_skins(SKIN_WAIT).await; // briefly; whatever is not done finishes later
+    let _ = tokio::join!(
+        accounts.sync_pending_skins(SKIN_WAIT),
+        accounts.sync_profile_capes(profile, SKIN_WAIT),
+    );
     let _ = app.emit(ACCOUNTS_CHANGED_EVENT, ());
-    AppearanceDto::from_profile(profile)
+    accounts.attach_capes(AppearanceDto::from_profile(profile), profile)
 }
 
 /// The account's current skin model and the capes it owns.
@@ -187,7 +200,8 @@ pub async fn account_appearance(
     // The profile may show a skin changed elsewhere: let the avatar follow it, in the background.
     note_skin(&accounts, &profile);
     accounts.sync_skins_in_background(&app);
-    Ok(AppearanceDto::from_profile(&profile))
+    accounts.sync_profile_capes(&profile, SKIN_WAIT).await;
+    Ok(accounts.attach_capes(AppearanceDto::from_profile(&profile), &profile))
 }
 
 /// Uploads a skin PNG with the chosen model. The bytes are checked here, whatever the interface did.
@@ -215,22 +229,25 @@ pub async fn set_account_skin(
     Ok(finish(&app, &accounts, &profile).await)
 }
 
-/// Goes back to the account's default skin.
+/// Switches the active custom skin's arm model without re-uploading a PNG.
 #[tauri::command]
-pub async fn reset_account_skin(
+pub async fn set_account_skin_variant(
     app: AppHandle,
     auth: State<'_, AuthState>,
     accounts: State<'_, AccountsState>,
     id: String,
+    variant: SkinVariant,
 ) -> Result<AppearanceDto, CodedError> {
     let result = async {
         let _change = accounts
             .begin_appearance_change()
             .ok_or(ProfileServiceError::Busy)?;
-        service(&auth, &accounts)?.reset_skin(&id).await
+        service(&auth, &accounts)?
+            .set_skin_variant(&id, variant)
+            .await
     }
     .await;
-    done("skin_reset", &result);
+    done("skin_variant", &result);
     let profile = result.map_err(ProfileServiceError::coded)?;
     Ok(finish(&app, &accounts, &profile).await)
 }
@@ -330,5 +347,34 @@ mod tests {
         let de: serde::de::value::BytesDeserializer<serde::de::value::Error> =
             huge_bytes.as_slice().into_deserializer();
         assert!(<BoundedSkinBytes as serde::Deserialize>::deserialize(de).is_err());
+    }
+
+    #[test]
+    fn from_profile_marks_has_custom_skin_only_for_valid_minecraft_textures_url() {
+        let base = MinecraftProfile {
+            uuid: "00000000-0000-4000-8000-00000000a001".into(),
+            name: "Alex_1".into(),
+            skin_variant: Some(SkinVariant::Classic),
+            skin_url: Some(
+                "http://textures.minecraft.net/texture/0123456789abcdef0123456789abcdef".into(),
+            ),
+            capes: Vec::new(),
+        };
+        let dto = AppearanceDto::from_profile(&base);
+        assert!(dto.has_custom_skin);
+        assert_eq!(dto.skin_variant, Some("classic"));
+
+        let no_skin = MinecraftProfile {
+            skin_url: None,
+            skin_variant: None,
+            ..base.clone()
+        };
+        assert!(!AppearanceDto::from_profile(&no_skin).has_custom_skin);
+
+        let untrusted = MinecraftProfile {
+            skin_url: Some("https://evil.example/texture/0123456789abcdef0123456789abcdef".into()),
+            ..base
+        };
+        assert!(!AppearanceDto::from_profile(&untrusted).has_custom_skin);
     }
 }

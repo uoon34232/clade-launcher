@@ -311,6 +311,8 @@ test.describe("when the launch is refused", () => {
 
       const signIn = page.getByRole("dialog", { name: text("signin.againTitle") });
       await expect(signIn).toBeVisible();
+      expect(await backend.calls("begin_sign_in")).toHaveLength(0);
+      await signIn.getByRole("button", { name: text("signin.method.browserAction") }).click();
       await expect
         .poll(async () => (await backend.calls("begin_sign_in")).map((c) => c.args))
         .toEqual([{ accountId: BLAKE.id }]);
@@ -434,85 +436,53 @@ test.describe("when the launch is refused", () => {
 });
 
 test.describe("a profile's files and its game exclude each other", () => {
-  test("Verify files and Remove are unavailable while the game starts or runs, and come back afterwards", async ({
-    page,
-    backend,
-    openApp,
-  }) => {
-    const verify = () => page.getByRole("menuitem", { name: text("profile.verify") });
-    const remove = () => page.getByRole("menuitem", { name: text("profile.remove") });
-    await openApp();
-    await profileTrigger(page).click();
-    await expect(page.getByRole("menu")).toBeVisible();
-    await expect(verify()).toBeEnabled();
-    await expect(remove()).toBeEnabled();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
-
-    await playButton(page).click();
-    await expect(playButton(page)).toHaveText(text("play.launching"));
-    await profileTrigger(page).click();
-    await expect(page.getByRole("menu")).toBeVisible();
-    await expect(verify()).toBeDisabled();
-    await expect(remove()).toBeDisabled();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
-
-    await backend.playing("survival");
-    await profileTrigger(page).click();
-    await expect(page.getByRole("menu")).toBeVisible();
-    await expect(verify()).toBeDisabled();
-    await expect(remove()).toBeDisabled();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
-
-    await backend.stopped("survival", { kind: "normal", reason: "closed", code: 0 });
-    await profileTrigger(page).click();
-    await expect(page.getByRole("menu")).toBeVisible();
-    await expect(verify()).toBeEnabled();
-    await expect(remove()).toBeEnabled();
-    expect(await backend.calls("prepare_profile")).toHaveLength(0);
-    expect(await backend.calls("remove_profile")).toHaveLength(0);
-  });
-
-  test("Profile settings disables editing actions while the profile is starting or running", async ({
+  test("Profile settings disables editing, verification and removal while the game starts or runs, and restores them afterwards", async ({
     page,
     backend,
     openApp,
   }) => {
     await openApp();
-    await playButton(page).click();
-    await expect(playButton(page)).toHaveText(text("play.launching"));
-
     await profileTrigger(page).click();
-    await page.getByRole("menuitem", { name: text("profile.settings") }).click();
-    const dialog = page.getByRole("dialog", { name: SURVIVAL.name });
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: SURVIVAL.name }) })
+      .click();
+    const dialog = page.getByRole("dialog", { name: text("profileModal.details") });
     await expect(dialog).toBeVisible();
 
     const expectLocked = async (locked: boolean) => {
       const nameInput = dialog.getByLabel(text("create.name"));
-      const changeVersion = dialog.getByRole("button", {
-        name: text("profileModal.changeVersion"),
-      });
+      const versionCombo = dialog.getByRole("combobox", { name: text("profileModal.version") });
       const verifyBtn = dialog.getByRole("button", { name: text("profile.verify") });
-      const removeBtn = dialog.getByRole("button", { name: text("profile.remove") });
-      const duplicateBtn = dialog.getByRole("button", { name: text("profileModal.duplicate") });
+      const removeBtn = dialog.getByRole("button", { name: text("profileModal.removeShort") });
       if (locked) {
         await expect(nameInput).toBeDisabled();
-        await expect(changeVersion).toBeDisabled();
+        await expect(versionCombo).toBeDisabled();
         await expect(verifyBtn).toBeDisabled();
         await expect(removeBtn).toBeDisabled();
-        await expect(duplicateBtn).toBeDisabled();
       } else {
         await expect(nameInput).toBeEnabled();
-        await expect(changeVersion).toBeEnabled();
+        await expect(versionCombo).toBeEnabled();
         await expect(verifyBtn).toBeEnabled();
         await expect(removeBtn).toBeEnabled();
-        await expect(duplicateBtn).toBeEnabled();
       }
-      await expect(dialog.getByRole("button", { name: text("profile.openFolder") })).toBeEnabled();
+      await expect(
+        dialog.getByRole("button", { name: text("profileModal.openFolder") }),
+      ).toBeEnabled();
       await expect(dialog.getByRole("button", { name: text("common.done") })).toBeEnabled();
     };
+
+    await expectLocked(false);
+    await dialog.getByRole("button", { name: text("common.done") }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await playButton(page).click();
+    await expect(playButton(page)).toHaveText(text("play.launching"));
+
+    await profileTrigger(page).click();
+    await page
+      .getByRole("menuitem", { name: text("profile.manage", { name: SURVIVAL.name }) })
+      .click();
+    await expect(dialog).toBeVisible();
 
     await expectLocked(true);
     await backend.playing("survival");
@@ -522,12 +492,14 @@ test.describe("a profile's files and its game exclude each other", () => {
 
     await dialog.getByRole("button", { name: text("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await backend.calls("prepare_profile")).toHaveLength(0);
+    expect(await backend.calls("remove_profile")).toHaveLength(0);
   });
 
   test.describe("multi-profile run isolation", () => {
     test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, onLaunch: "keep_open" } } });
 
-    test("switching to an idle profile keeps Play and menu actions enabled while another profile runs", async ({
+    test("switching to an idle profile keeps Play and profile actions enabled while another profile runs", async ({
       page,
       backend,
       openApp,
@@ -545,9 +517,18 @@ test.describe("a profile's files and its game exclude each other", () => {
       await expect(playButton(page)).toHaveText(text("play.play"));
       await expect(playButton(page)).toBeEnabled();
       await profileTrigger(page).click();
-      await expect(page.getByRole("menuitem", { name: text("profile.verify") })).toBeEnabled();
-      await expect(page.getByRole("menuitem", { name: text("profile.remove") })).toBeEnabled();
+      await page
+        .getByRole("menuitem", { name: text("profile.manage", { name: CREATIVE.name }) })
+        .click();
+      const creativeDialog = page.getByRole("dialog", { name: text("profileModal.details") });
+      await expect(
+        creativeDialog.getByRole("button", { name: text("profile.verify") }),
+      ).toBeEnabled();
+      await expect(
+        creativeDialog.getByRole("button", { name: text("profileModal.removeShort") }),
+      ).toBeEnabled();
       await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
 
       await playButton(page).click();
       await expect(playButton(page)).toHaveText(text("play.launching"));
@@ -746,15 +727,32 @@ test.describe("framed game mode (inside Clade)", () => {
     await expect(playButton(page)).toBeEnabled();
   });
 
-  test("entering framed mode closes an open modal surface", async ({ page, backend, openApp }) => {
+  test("entering framed mode closes an open modal surface, keeps Play busy during launch veil, and defers crash modals until embed ends", async ({
+    page,
+    backend,
+    openApp,
+  }) => {
     await openApp();
     await playButton(page).click();
+    await expect(page.locator(".hero-stage")).toHaveAttribute("inert", "");
+    await expect(playButton(page)).toHaveText(text("play.launching"));
+
+    // If a modal is open when framed mode attaches, it closes cleanly
+    await backend.embedded("survival", false);
+    await backend.stopped("survival", { kind: "normal", reason: "clean_exit" });
     await settingsButton(page).click();
     await expect(page.getByRole("dialog", { name: text("settings.title") })).toBeVisible();
 
     await backend.embedded("survival", true);
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(page.getByTestId("game-stage")).toHaveAttribute("aria-hidden", "false");
+
+    // A background profile crash while embed.active is true is deferred until embed ends
+    await backend.stopped("creative", { kind: "crashed", reason: "java_crash" });
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await backend.embedded("survival", false);
+    await expect(page.getByRole("dialog", { name: text("problem.endedTitle") })).toBeVisible();
   });
 
   test("a pre-embed failure clears the launch veil and reports the exit without mounting game-stage-exit", async ({

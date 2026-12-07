@@ -7,6 +7,7 @@ import {
   accountTrigger,
   dock,
   headline,
+  openSettings,
   playButton,
   profileTrigger,
   settingsButton,
@@ -77,17 +78,15 @@ test.describe("language", () => {
     const phraseKey = `phrase.${phraseId}` as keyof typeof en;
     await expect(headline(page)).toHaveText(text(phraseKey));
 
-    await settingsButton(page).click();
-    const settings = page.getByRole("dialog", { name: text("settings.title") });
+    const settings = await openSettings(page);
     await expect(settings).toBeVisible();
 
     // ---- Русский
     await settings.getByRole("radio", { name: "Русский" }).click();
     await expect(page.getByRole("dialog", { name: textRu("settings.title") })).toBeVisible();
-    await expect(page.getByRole("switch", { name: textRu("settings.sound") })).toBeVisible();
+    await expect(page.getByRole("switch", { name: textRu("settings.soundShort") })).toBeVisible();
     await expect(page.getByRole("button", { name: textRu("common.done") })).toBeVisible();
     await expect(page.locator("html")).toHaveAttribute("lang", "ru");
-    // the language was saved through the backend, and nowhere else
     await expect.poll(async () => (await backend.state()).ui.language).toBe("ru");
     expect((await backend.calls("set_language")).map((c) => c.args)).toEqual([{ language: "ru" }]);
     await assertNoBrowserStorage(page);
@@ -109,7 +108,7 @@ test.describe("language", () => {
     await expect(page.getByRole("dialog")).toHaveCount(0);
 
     // ---- back to English
-    await settingsButton(page).click();
+    await openSettings(page);
     await page.getByRole("radio", { name: "English" }).click();
     await expect(page.getByRole("dialog", { name: text("settings.title") })).toBeVisible();
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
@@ -134,8 +133,7 @@ test.describe("language", () => {
     await openApp();
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
 
-    await settingsButton(page).click();
-    const settings = page.getByRole("dialog", { name: text("settings.title") });
+    const settings = await openSettings(page);
     await expect(settings).toBeVisible();
     await expect(settings.getByRole("radio", { name: "English" })).toBeChecked();
 
@@ -172,7 +170,6 @@ test.describe("language", () => {
     await name.fill("Weekend");
     await expect(name).toBeFocused();
 
-    // The backend announces a language change (as it does for any change made elsewhere).
     const liveUi = (await backend.state()).ui;
     expect(liveUi.lastPhrase).not.toBeNull();
     await backend.emit("ui-settings-changed", { ...liveUi, language: "ru" });
@@ -241,35 +238,6 @@ test.describe("an explicit English choice on a Russian Windows", () => {
     await expect(page.locator("html")).toHaveAttribute("lang", "en");
     await expect(page.getByText(text("hero.subtitle"))).toBeVisible();
   });
-
-  test("resetting settings clears the explicit choice and falls back to Russian", async ({
-    page,
-    backend,
-    openApp,
-  }) => {
-    await openApp();
-    await expect(page.locator("html")).toHaveAttribute("lang", "en");
-
-    await settingsButton(page).click();
-    const settings = page.getByRole("dialog", { name: text("settings.title") });
-    await expect(settings).toBeVisible();
-
-    await settings.getByRole("button", { name: text("settings.reset") }).click();
-    await expect(settings.getByText(text("settings.resetConfirm"))).toBeVisible();
-    await settings.getByRole("button", { name: text("settings.resetDo") }).click();
-
-    await expect(page.getByRole("dialog", { name: textRu("settings.title") })).toBeVisible();
-    await expect(page.getByRole("radio", { name: "Русский" })).toBeChecked();
-    await expect(page.locator("html")).toHaveAttribute("lang", "ru");
-    await expect.poll(async () => (await backend.state()).ui.language).toBeNull();
-    expect(await backend.calls("reset_settings")).toHaveLength(1);
-
-    await page.getByRole("button", { name: textRu("common.done") }).click();
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(page.getByText(textRu("hero.subtitle"))).toBeVisible();
-    await expect(page.getByText(PLAYTIME_RU)).toBeVisible();
-    await expect(playButton(page)).toHaveText(textRu("play.play"));
-  });
 });
 
 test.describe("Russian layout at the smallest 960x600 window", () => {
@@ -305,10 +273,7 @@ test.describe("Russian layout at the smallest 960x600 window", () => {
       .click();
     const account = page.getByRole("dialog", { name: ALEX.username });
     await expect(account).toBeVisible();
-    // Wait for async `account_appearance` to settle before measuring layout dimensions.
     await expect(account.getByText(textRu("appearance.noCapes"))).toBeVisible();
-    // AccountDialog uses Modal's `max-h-[calc(100vh-2rem)] overflow-y-auto`, so verify the
-    // dialog stays inside the 960x600 viewport with zero horizontal overflow.
     await assertDialogFitsViewport(account);
     await account.getByRole("button", { name: textRu("common.done") }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -343,18 +308,15 @@ test.describe("Russian layout at the smallest 960x600 window", () => {
         .click();
       const account = page.getByRole("dialog", { name: ALEX.username });
       await expect(account).toBeVisible();
-      await expect(account.getByText(textRu("accountModal.capeAvailable"))).toBeVisible();
-      await expect(account.getByRole("listitem")).toHaveCount(2);
+      await expect(account.getByText("Migrator")).toBeVisible();
       await expect(
-        account.getByRole("button", { name: textRu("appearance.hideCape") }),
+        account.getByRole("button", { name: textRu("appearance.equippedRemove") }),
       ).toBeVisible();
 
       await assertDialogFitsViewport(account);
-      const listHorizontalFit = await account.evaluate((el) => {
-        const list = el.querySelector("ul");
-        return list ? list.scrollWidth <= list.clientWidth + 1 : false;
-      });
-      expect(listHorizontalFit).toBe(true);
+      await account.getByRole("button", { name: textRu("appearance.nextCape") }).click();
+      await expect(account.getByText(textRu("appearance.capeUnnamed", { n: 2 }))).toBeVisible();
+      await assertDialogFitsViewport(account);
 
       await account.getByRole("button", { name: textRu("common.done") }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);

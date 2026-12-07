@@ -15,9 +15,9 @@
 //! Endpoints (https only, the fixed host [`SERVICE_HOST`], bearer token; as documented by the
 //! community-maintained Minecraft Wiki and used by the official launcher, since Mojang publishes no
 //! formal specification, so everything that depends on it stays in this module):
-//! `GET /minecraft/profile`, `POST /minecraft/profile/skins` (multipart `variant` + `file`),
-//! `DELETE /minecraft/profile/skins/active`, `PUT /minecraft/profile/capes/active`
-//! (`{"capeId"}`), `DELETE /minecraft/profile/capes/active`. The client never follows a redirect,
+//! `GET /minecraft/profile`, `POST /minecraft/profile/skins` (multipart `variant` + `file` or JSON
+//! `{"variant","url"}`), `PUT /minecraft/profile/capes/active` (`{"capeId"}`),
+//! `DELETE /minecraft/profile/capes/active`. The client never follows a redirect,
 //! so the token cannot be forwarded to another host, and a change is sent exactly once: it is never
 //! retried (the skin endpoint is rate limited).
 
@@ -38,7 +38,6 @@ use crate::vault::Vault;
 pub const SERVICE_HOST: &str = "api.minecraftservices.com";
 pub const PROFILE_PATH: &str = "/minecraft/profile";
 pub const SKINS_PATH: &str = "/minecraft/profile/skins";
-pub const ACTIVE_SKIN_PATH: &str = "/minecraft/profile/skins/active";
 pub const ACTIVE_CAPE_PATH: &str = "/minecraft/profile/capes/active";
 
 /// A local skin file is read fully into memory, so it is bounded. A 64x64 skin is a few kilobytes;
@@ -104,6 +103,9 @@ pub struct OwnedCape {
     /// The name the service gives the cape ("Migrator"), cleaned up for display.
     pub alias: Option<String>,
     pub active: bool,
+    /// The public address of the cape texture (`textures.minecraft.net`). Never sent to the
+    /// frontend; `skin.rs` validates and caches it before returning an inline PNG.
+    pub url: Option<String>,
 }
 
 /// What the service reports about one account's profile. Only what the launcher uses is kept.
@@ -254,9 +256,10 @@ pub trait ProfileService: Send + Sync {
         variant: SkinVariant,
         skin: SkinPng,
     ) -> impl Future<Output = Result<MinecraftProfile, ProfileServiceError>> + Send;
-    fn reset_skin(
+    fn set_skin_variant(
         &self,
         account_id: &str,
+        variant: SkinVariant,
     ) -> impl Future<Output = Result<MinecraftProfile, ProfileServiceError>> + Send;
     /// `None` hides the cape. `Some` must be one of the account's [`OwnedCape`]s.
     fn set_cape(
@@ -333,6 +336,7 @@ pub fn parse_profile(body: &[u8]) -> Result<MinecraftProfile, ProfileServiceErro
                         id,
                         alias: c.get("alias").and_then(Value::as_str).and_then(clean_alias),
                         active: is_active(c),
+                        url: c.get("url").and_then(Value::as_str).map(str::to_owned),
                     })
                 })
                 .collect()
@@ -611,19 +615,39 @@ impl<T: Transport> ProfileService for MinecraftServices<'_, T> {
         .await
     }
 
-    async fn reset_skin(&self, account_id: &str) -> Result<MinecraftProfile, ProfileServiceError> {
+    async fn set_skin_variant(
+        &self,
+        account_id: &str,
+        variant: SkinVariant,
+    ) -> Result<MinecraftProfile, ProfileServiceError> {
         let (meta, mut token) = self.credentials(account_id).await?;
         let mut refreshed = false;
+        let current = self.read(&meta, &mut token, &mut refreshed).await?;
+        let Some(tex) = current
+            .skin_url
+            .as_deref()
+            .and_then(crate::skin::parse_texture)
+        else {
+            return Ok(current);
+        };
+        if current.skin_variant == Some(variant) {
+            return Ok(current);
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "variant": variant.form_value(),
+            "url": tex.url.as_str(),
+        }))
+        .map_err(|_| ProfileServiceError::BadResponse("skin variant payload"))?;
         self.change(
             &meta,
             &mut token,
             &mut refreshed,
             Change {
                 op: Op::Skin,
-                method: Method::Delete,
-                path: ACTIVE_SKIN_PATH,
-                content_type: None,
-                body: Vec::new(),
+                method: Method::Post,
+                path: SKINS_PATH,
+                content_type: Some("application/json".to_owned()),
+                body,
             },
         )
         .await
