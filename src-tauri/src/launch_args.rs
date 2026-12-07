@@ -269,6 +269,8 @@ impl GameCommand {
         let compat_rootp = crate::portable::fsutil::child_compatible_path(root.path())
             .to_string_lossy()
             .into_owned();
+        let short_rootp = crate::portable::fsutil::short_path_if_available(root.path())
+            .map(|p| p.to_string_lossy().into_owned());
         let prog = self.program.to_string_lossy().into_owned();
         let mut parts = Vec::with_capacity(self.args.len() + 1);
         let mut hide_next = false;
@@ -288,6 +290,11 @@ impl GameCommand {
             text = text.replace(&rootp, "<clade>");
             if !compat_rootp.is_empty() && compat_rootp != rootp {
                 text = text.replace(&compat_rootp, "<clade>");
+            }
+            if let Some(short) = &short_rootp {
+                if !short.is_empty() && short != &rootp && short != &compat_rootp {
+                    text = text.replace(short, "<clade>");
+                }
             }
             text = text
                 .replace(r"..\..\..", "<clade>")
@@ -473,9 +480,17 @@ fn compact_classpath_relative(
         return Ok(());
     };
     let child_root = crate::portable::fsutil::child_compatible_path(root);
-    let Some(rel_game) = crate::portable::fsutil::strip_prefix_portable(game_dir, root)
-        .or_else(|| crate::portable::fsutil::strip_prefix_portable(game_dir, &child_root))
-    else {
+    let short_root = crate::portable::fsutil::short_path_if_available(root);
+    let strip_root = |p: &Path| {
+        crate::portable::fsutil::strip_prefix_portable(p, root)
+            .or_else(|| crate::portable::fsutil::strip_prefix_portable(p, &child_root))
+            .or_else(|| {
+                short_root
+                    .as_deref()
+                    .and_then(|sr| crate::portable::fsutil::strip_prefix_portable(p, sr))
+            })
+    };
+    let Some(rel_game) = strip_root(game_dir) else {
         return Ok(());
     };
     let depth = rel_game
@@ -491,11 +506,7 @@ fn compact_classpath_relative(
     }
     let mut rewritten = Vec::new();
     for entry in jvm_args[cp_idx + 1].split(';') {
-        if let Some(rel) = crate::portable::fsutil::strip_prefix_portable(Path::new(entry), root)
-            .or_else(|| {
-                crate::portable::fsutil::strip_prefix_portable(Path::new(entry), &child_root)
-            })
-        {
+        if let Some(rel) = strip_root(Path::new(entry)) {
             rewritten.push(utf8(&up.join(rel))?);
         } else {
             rewritten.push(entry.to_owned());

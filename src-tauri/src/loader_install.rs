@@ -329,7 +329,15 @@ fn is_inside_child_compatible(base: &Path, candidate: &Path) -> bool {
         return true;
     }
     let compat_base = crate::portable::fsutil::child_compatible_path(base);
-    compat_base != base && is_inside(&compat_base, candidate)
+    if compat_base != base && is_inside(&compat_base, candidate) {
+        return true;
+    }
+    if let Some(short_base) = crate::portable::fsutil::short_path_if_available(base) {
+        if is_inside(&short_base, candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn build_installer_command(

@@ -1201,12 +1201,15 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
         29
     );
 
-    // 1) Compaction tier (> 20,000 UTF-16 chars, <= 28,000 after relativizing):
+    // 1) Compaction tier (> 20,000 UTF-16 chars, <= 28,000 after relativizing), crossing the
+    //    >= 248-char `GetShortPathNameW` boundary for individual `.jar` paths while `root` itself
+    //    remains < 248 chars:
     let dir = tempfile::tempdir().unwrap();
     let deep = dir
         .path()
         .join("a_very_deeply_nested_portable_usb_folder_structure_segment_one")
         .join("a_very_deeply_nested_portable_usb_folder_structure_segment_two")
+        .join("extra_usb_segment_twenty")
         .join("Clade Folder");
     let root = PortableRoot::at(deep);
     root.ensure_layout().unwrap();
@@ -1214,7 +1217,7 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
 
     let mut lib_vals = Vec::new();
     let mut lib_paths_owned = Vec::new();
-    for idx in 0..115 {
+    for idx in 0..160 {
         let rel = format!("org/example/modlib{idx:03}/1.0.{idx}/modlib{idx:03}-1.0.{idx}.jar");
         lib_vals.push(lib(&format!("org.example:modlib{idx:03}:1.0.{idx}"), &rel));
         lib_paths_owned.push(rel);
@@ -1236,10 +1239,20 @@ fn huge_classpaths_compact_to_relative_paths_and_spill_to_a_secret_free_argfile_
             .iter()
             .all(|p| p.starts_with(r"..\..\..\") || p.starts_with("../../../")),
         "entries under root compacted relative to instances/<id>/game: {:?}",
-        &cp_entries[..3]
+        cp_entries
+            .iter()
+            .filter(|p| !p.starts_with(r"..\..\..\") && !p.starts_with("../../../"))
+            .take(3)
+            .collect::<Vec<_>>()
     );
     let shown = compacted.redacted(&e_deep.root);
     assert!(!shown.contains(TOKEN) && shown.contains("<clade>"));
+    if let Some(short_root) = crate::portable::fsutil::short_path_if_available(e_deep.root.path()) {
+        assert!(
+            !shown.contains(&*short_root.to_string_lossy()),
+            "redacted command must not leak 8.3 short root path: {shown}"
+        );
+    }
 
     // 2) Argfile tier (> 28,000 UTF-16 chars even after relative compaction):
     let e_huge = env();

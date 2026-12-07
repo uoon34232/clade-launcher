@@ -91,35 +91,54 @@ fn has_verbatim_prefix(path: &Path) -> bool {
     )
 }
 
+/// Queries Win32 `GetShortPathNameW` (via an extended-length verbatim path) and returns the
+/// stripped non-verbatim `8.3` short path whenever Windows provides one distinct from `path`.
+pub fn short_path_if_available(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let stripped = strip_verbatim_win32(path);
+    let in_wide = verbatim_wide_null(path);
+    // SAFETY: `in_wide` is NUL-terminated UTF-16; a null output buffer with length 0 queries
+    // the required buffer size in UTF-16 code units (including terminating NUL).
+    let needed = unsafe { GetShortPathNameW(in_wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (needed as usize) + 1];
+    // SAFETY: `in_wide` and `buf` are valid for the duration of the call.
+    let written =
+        unsafe { GetShortPathNameW(in_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || (written as usize) >= buf.len() {
+        return None;
+    }
+    let raw_short = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+    let short_clean = strip_verbatim_win32(&raw_short);
+    if !short_clean.as_os_str().is_empty()
+        && short_clean != stripped
+        && !has_verbatim_prefix(&short_clean)
+    {
+        Some(short_clean)
+    } else {
+        None
+    }
+}
+
 /// Normalizes `path` for child processes (`CreateProcessW` `current_dir`, Java 8, and Forge CLI
 /// arguments) that reject `\\?\` verbatim prefixes: strips `\\?\UNC\server\share...` and
 /// `\\?\<drive>:\...`, and when the stripped UTF-16 length is `>= 248`, queries Win32
 /// `GetShortPathNameW` via `to_verbatim_win32` and returns the shorter `8.3` non-verbatim path if
 /// available.
 pub fn child_compatible_path(path: &Path) -> PathBuf {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    use std::os::windows::ffi::OsStrExt;
 
     let stripped = strip_verbatim_win32(path);
     let stripped_len = stripped.as_os_str().encode_wide().count();
     if stripped_len >= 248 {
-        let in_wide = verbatim_wide_null(path);
-        // SAFETY: `in_wide` is NUL-terminated UTF-16; a null output buffer with length 0 queries
-        // the required buffer size in UTF-16 code units (including terminating NUL).
-        let needed = unsafe { GetShortPathNameW(in_wide.as_ptr(), std::ptr::null_mut(), 0) };
-        if needed > 0 {
-            let mut buf = vec![0u16; (needed as usize) + 1];
-            // SAFETY: `in_wide` and `buf` are valid for the duration of the call.
-            let written =
-                unsafe { GetShortPathNameW(in_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-            if written > 0 && (written as usize) < buf.len() {
-                let raw_short = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
-                let short_clean = strip_verbatim_win32(&raw_short);
-                let short_len = short_clean.as_os_str().encode_wide().count();
-                if short_len > 0 && short_len < stripped_len && !has_verbatim_prefix(&short_clean) {
-                    return short_clean;
-                }
+        if let Some(short_clean) = short_path_if_available(path) {
+            if short_clean.as_os_str().encode_wide().count() < stripped_len {
+                return short_clean;
             }
         }
     }
