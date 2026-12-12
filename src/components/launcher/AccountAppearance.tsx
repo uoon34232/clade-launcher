@@ -117,6 +117,7 @@ export function AccountAppearance({
   const pendingCapeFocus = useRef<PendingCapeFocus>(null);
   const pendingRetryFocus = useRef(false);
   const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const lastFailedAction = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     alive.current = true;
@@ -139,6 +140,7 @@ export function AccountAppearance({
       restoreModelFocus.current = false;
       pendingCapeFocus.current = null;
       pendingRetryFocus.current = false;
+      lastFailedAction.current = null;
     }
     sourceKeyRef.current = { id: account.id, api, needsSignIn };
   }, [account.id, api, needsSignIn]);
@@ -221,6 +223,7 @@ export function AccountAppearance({
   const reload = useCallback(() => {
     if (!alive.current || (!skin && !cape) || needsSignIn || needsSignInRef.current) return;
     const seq = ++requestSeq.current;
+    lastFailedAction.current = null;
     setError(null);
     setLoad({ kind: "loading" });
     api.appearance(account.id).then(
@@ -245,12 +248,13 @@ export function AccountAppearance({
     kind: Exclude<Busy, null>,
     run: () => Promise<Appearance>,
     capeFocus?: PendingCapeFocus,
-    options?: { playClick?: boolean; onError?: () => void },
+    options?: { playClick?: boolean; onError?: () => void; retry?: () => void },
   ) => {
     if (disabled || inFlight.current) return;
     inFlight.current = true;
     const seq = ++requestSeq.current;
     pendingCapeFocus.current = capeFocus ?? null;
+    lastFailedAction.current = null;
     setBusy(kind);
     setError(null);
     if (options?.playClick !== false) playSound("click");
@@ -270,6 +274,7 @@ export function AccountAppearance({
         if (kind === "upload") restoreUploadFocus.current = true;
         if (kind === "model") restoreModelFocus.current = true;
         options?.onError?.();
+        lastFailedAction.current = options?.retry ?? (() => change(kind, run, capeFocus, options));
         setError(e);
       },
     );
@@ -280,12 +285,17 @@ export function AccountAppearance({
     e.target.value = "";
     if (!file || disabled || inFlight.current) return;
     if (file.size > MAX_SKIN_BYTES) {
+      lastFailedAction.current = null;
       setError({ code: "skin_too_large" });
       return;
     }
-    change("upload", async () =>
-      api.setSkin(account.id, model, new Uint8Array(await file.arrayBuffer())),
-    );
+    const targetAccount = account.id;
+    const targetModel = model;
+    let cachedBytes: Uint8Array | null = null;
+    change("upload", async () => {
+      cachedBytes ??= new Uint8Array(await file.arrayBuffer());
+      return api.setSkin(targetAccount, targetModel, cachedBytes);
+    });
   };
 
   const ready = load.kind === "ready";
@@ -327,11 +337,21 @@ export function AccountAppearance({
         retryButtonRef={retryButtonRef}
         onRetry={() => {
           pendingRetryFocus.current = true;
-          reload();
+          if (load.kind === "failed") {
+            reload();
+          } else if (lastFailedAction.current) {
+            lastFailedAction.current();
+          } else {
+            reload();
+          }
         }}
         onUnlocked={() => {
           onUnlockFocus?.();
-          reload();
+          if (load.kind !== "failed" && lastFailedAction.current) {
+            lastFailedAction.current();
+          } else {
+            reload();
+          }
         }}
         onAsking={setRecovering}
         onVaultReset={onVaultReset}
@@ -356,12 +376,17 @@ export function AccountAppearance({
               playSound("select");
               setModel(next);
               if (look?.hasCustomSkin && api.setSkinModel && next !== look.skinModel) {
-                change("model", () => api.setSkinModel!(account.id, next), undefined, {
-                  playClick: false,
-                  onError: () => {
-                    if (look.skinModel) setModel(look.skinModel);
-                  },
-                });
+                const runModelChange = () => {
+                  setModel(next);
+                  change("model", () => api.setSkinModel!(account.id, next), undefined, {
+                    playClick: false,
+                    onError: () => {
+                      if (look.skinModel) setModel(look.skinModel);
+                    },
+                    retry: runModelChange,
+                  });
+                };
+                runModelChange();
               }
             }}
             label={t("accountModal.skinModel")}

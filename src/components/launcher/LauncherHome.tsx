@@ -206,7 +206,6 @@ export function LauncherHome({
   const stageRef = useRef<HTMLDivElement>(null);
   const refreshSeqRef = useRef(0);
   const accountsSeqRef = useRef(0);
-  const selectAccountSeqRef = useRef(0);
   const selectProfileSeqRef = useRef(0);
   const switchTimerRef = useRef<number | null>(null);
   useEffect(
@@ -303,6 +302,11 @@ export function LauncherHome({
       unlisten?.();
     };
   }, [api, selectedId, selectedReady, surface.kind, refresh]);
+
+  const applyAccounts = useCallback((snap: AccountsSnapshot) => {
+    accountsSeqRef.current += 1;
+    setAccounts(snap);
+  }, []);
 
   const refreshAccounts = useCallback(() => {
     const seq = ++accountsSeqRef.current;
@@ -493,14 +497,14 @@ export function LauncherHome({
 
   // Choosing an account changes who plays, never what is played: no profile is touched.
   const selectAccount = (id: string) => {
-    const seq = ++selectAccountSeqRef.current;
+    const seq = ++accountsSeqRef.current;
     setAccounts((a) => ({ ...a, active: id }));
     accountsClient.select(id).then(
       (snap) => {
-        if (selectAccountSeqRef.current === seq) setAccounts(snap);
+        if (accountsSeqRef.current === seq) setAccounts(snap);
       },
       () => {
-        if (selectAccountSeqRef.current === seq) refreshAccounts();
+        if (accountsSeqRef.current === seq) refreshAccounts();
       },
     );
   };
@@ -896,7 +900,7 @@ export function LauncherHome({
                 }}
                 onOpenLogs={(id) => void launchClient.openLogs(id).catch(() => undefined)}
                 onVaultReset={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   // "Start fresh" archived the old vault: the account must sign in again before it can play.
                   setProblem((cur) =>
                     cur?.kind === "refused"
@@ -919,10 +923,10 @@ export function LauncherHome({
                 onOpenChange={(o) => !o && close()}
                 account={signingIn ? { id: signingIn.id, username: signingIn.username } : null}
                 onSignedIn={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   close();
                 }}
-                onVaultReset={setAccounts}
+                onVaultReset={applyAccounts}
                 api={accountsClient}
               />
             )}
@@ -933,10 +937,10 @@ export function LauncherHome({
                 onClose={close}
                 onSignInAgain={(id) => switchSurface({ kind: "sign-in", accountId: id })}
                 onRemoved={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   close();
                 }}
-                onVaultReset={setAccounts}
+                onVaultReset={applyAccounts}
                 api={accountsClient}
               />
             )}

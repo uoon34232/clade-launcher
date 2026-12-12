@@ -610,7 +610,7 @@ function Body({
         </button>
         <button
           type="button"
-          disabled={verifyDisabled || saving}
+          disabled={verifyDisabled || saving || isDirty}
           onClick={() => {
             playSound("click");
             onVerify();

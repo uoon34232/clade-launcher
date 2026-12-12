@@ -495,6 +495,26 @@ describe("Profile settings dialog", () => {
     expect(d.getByLabelText<HTMLInputElement>("Name").disabled).toBe(false);
   });
 
+  it("disables Verify files while the dialog has unsaved edits and re-enables it when reverted", async () => {
+    const { api } = setup(snap([profile()]));
+    await flush();
+
+    const dialog = await openProfileSettings("Survival");
+    const d = within(dialog);
+    const verifyBtn = d.getByRole<HTMLButtonElement>("button", { name: "Verify files" });
+    const nameInput = d.getByLabelText<HTMLInputElement>("Name");
+
+    expect(verifyBtn.disabled).toBe(false);
+
+    fireEvent.change(nameInput, { target: { value: "Survival Edited" } });
+    expect(verifyBtn.disabled).toBe(true);
+    fireEvent.click(verifyBtn);
+    expect(api.prepare).not.toHaveBeenCalled();
+
+    fireEvent.change(nameInput, { target: { value: "Survival" } });
+    expect(verifyBtn.disabled).toBe(false);
+  });
+
   it("blocks backdrop close when dirty and locks Escape and actions while saving", async () => {
     const { api } = setup(snap([profile()]));
     await flush();
