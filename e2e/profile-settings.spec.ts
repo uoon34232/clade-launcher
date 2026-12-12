@@ -241,6 +241,9 @@ test.describe("profile settings", () => {
             ...DEFAULT_CONFIG.catalog.entries,
             { id: "26.4-snapshot-3", kind: "snapshot", releaseTime: "2026-10-27T12:00:00+00:00" },
             { id: "1.21.11", kind: "release", releaseTime: "2025-12-09T12:00:00+00:00" },
+            { id: "1.21.10", kind: "release", releaseTime: "2025-10-07T12:00:00+00:00" },
+            { id: "1.21.9", kind: "release", releaseTime: "2025-09-30T12:00:00+00:00" },
+            { id: "1.21.8", kind: "release", releaseTime: "2025-07-17T12:00:00+00:00" },
           ],
         },
       },
@@ -286,6 +289,31 @@ test.describe("profile settings", () => {
           ),
         )
         .toBe(true);
+
+      // Scrolling the version list must never mount/unmount scroll-arrow bars or shift list bounds
+      await expect(page.locator('[data-slot="select-scroll-up-button"]')).toHaveCount(0);
+      await expect(page.locator('[data-slot="select-scroll-down-button"]')).toHaveCount(0);
+      const selectList = page.locator('[data-slot="select-list"]');
+      await selectList.evaluate(async (el) => {
+        const popup = el.closest('[data-slot="select-content"]') ?? el;
+        await Promise.all(
+          popup.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => {})),
+        );
+      });
+      const beforeScroll = await selectList.boundingBox();
+      expect(beforeScroll).not.toBeNull();
+      await selectList.evaluate((el) => {
+        el.scrollTop = 48;
+      });
+      await expect.poll(() => selectList.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await expect(page.locator('[data-slot="select-scroll-up-button"]')).toHaveCount(0);
+      await expect(page.locator('[data-slot="select-scroll-down-button"]')).toHaveCount(0);
+      const duringScroll = await selectList.boundingBox();
+      expect(duringScroll).not.toBeNull();
+      expect(Math.abs(duringScroll!.y - beforeScroll!.y)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(duringScroll!.height - beforeScroll!.height)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(duringScroll!.width - beforeScroll!.width)).toBeLessThanOrEqual(0.5);
+
       await page.keyboard.press("Escape");
       await expect(listbox).toHaveCount(0);
 
