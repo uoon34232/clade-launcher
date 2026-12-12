@@ -65,7 +65,7 @@ pub struct AppState {
 fn wake_main_window(app_handle: &tauri::AppHandle) {
     app_handle
         .state::<launch_cmd::LaunchState>()
-        .set_exit_when_idle(false);
+        .set_hidden_by_close(false);
     webview::resume_window(app_handle);
     if let Some(w) = app_handle.get_webview_window("main") {
         let _ = w.show();
@@ -277,13 +277,13 @@ pub fn run() {
     let result = tauri::Builder::default()
         .on_window_event(|window, event| match event {
             // Closing the window while Minecraft runs must not end the game or lose its playtime:
-            // hide the window and keep Clade alive (no tray, no service) until the game exits.
+            // hide temporarily, then show Clade again after the last game exits.
             // A window that is on screen again (someone started Clade once more) is not "closed".
             tauri::WindowEvent::Focused(true) => {
                 window
                     .app_handle()
                     .state::<launch_cmd::LaunchState>()
-                    .set_exit_when_idle(false);
+                    .set_hidden_by_close(false);
                 webview::resume_window(window.app_handle());
                 glass::resume(window.app_handle());
                 game_embed::on_host_focused(window.app_handle());

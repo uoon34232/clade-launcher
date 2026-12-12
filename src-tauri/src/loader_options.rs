@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::loaders::{self, LoaderKind, OfferedVersion};
 use crate::mc_catalog::Origin;
-use crate::net::Fetcher;
+use crate::net::{FetchError, Fetcher};
 use crate::portable::fsutil::{atomic_write, read_bounded, remove_file_with_retry};
 use crate::versions::{LoaderVersion, McVersion};
 
@@ -137,6 +137,64 @@ fn build(
     }
 }
 
+/// Per-version meta APIs signal an unsupported Minecraft version with a 4xx status instead of an
+/// empty JSON array: Quilt's `/v3/versions/loader/<mc>` answers `404`, and Fabric's
+/// `/v2/versions/loader/<mc>` answers `400` for pre-intermediary versions such as `1.12.2`.
+fn is_unsupported_version_status(kind: LoaderKind, status: u16) -> bool {
+    matches!(
+        (kind, status),
+        (LoaderKind::Quilt, 404) | (LoaderKind::Fabric, 400 | 404)
+    )
+}
+
+async fn save_cache(
+    cache_dir: &Path,
+    path: &Path,
+    kind: LoaderKind,
+    now: i64,
+    raw_body: Option<&[u8]>,
+    offers: &[OfferedVersion],
+) {
+    let serialized = if is_global(kind) {
+        raw_body
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .and_then(|value| {
+                serde_json::to_vec(&CachedRaw {
+                    schema: SCHEMA,
+                    fetched_at: now,
+                    body: value,
+                })
+                .ok()
+            })
+    } else {
+        serde_json::to_vec(&CachedOffers {
+            schema: SCHEMA,
+            fetched_at: now,
+            offers: offers.to_vec(),
+        })
+        .ok()
+    };
+    if let Some(bytes) = serialized {
+        let write_path = path.to_path_buf();
+        let prune_dir = cache_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = atomic_write(&write_path, &bytes);
+            if !is_global(kind) {
+                prune(
+                    &prune_dir,
+                    if kind == LoaderKind::Fabric {
+                        "loader-fabric--"
+                    } else {
+                        "loader-quilt--"
+                    },
+                    KEEP_PER_MC_FILES,
+                );
+            }
+        })
+        .await;
+    }
+}
+
 /// Compatible versions of one loader for `mc`, from the official catalog or its saved copy.
 pub async fn options_for<F: Fetcher>(
     fetcher: &F,
@@ -152,48 +210,15 @@ pub async fn options_for<F: Fetcher>(
             Ok(body) => match loaders::parse_catalog(kind, mc, &body) {
                 Ok(offers) => {
                     // Validated: now (and only now) save. Saving never fails the request.
-                    let serialized = if is_global(kind) {
-                        serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok()
-                            .and_then(|value| {
-                                serde_json::to_vec(&CachedRaw {
-                                    schema: SCHEMA,
-                                    fetched_at: now,
-                                    body: value,
-                                })
-                                .ok()
-                            })
-                    } else {
-                        serde_json::to_vec(&CachedOffers {
-                            schema: SCHEMA,
-                            fetched_at: now,
-                            offers: offers.clone(),
-                        })
-                        .ok()
-                    };
-                    if let Some(bytes) = serialized {
-                        let write_path = path.clone();
-                        let prune_dir = cache_dir.to_path_buf();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = atomic_write(&write_path, &bytes);
-                            if !is_global(kind) {
-                                prune(
-                                    &prune_dir,
-                                    if kind == LoaderKind::Fabric {
-                                        "loader-fabric--"
-                                    } else {
-                                        "loader-quilt--"
-                                    },
-                                    KEEP_PER_MC_FILES,
-                                );
-                            }
-                        })
-                        .await;
-                    }
+                    save_cache(cache_dir, &path, kind, now, Some(&body), &offers).await;
                     return build(kind, offers, Origin::Network, None);
                 }
                 Err(_) => "the loader's answer was not understood".to_owned(),
             },
+            Err(FetchError::Status(status)) if is_unsupported_version_status(kind, status) => {
+                save_cache(cache_dir, &path, kind, now, None, &[]).await;
+                return build(kind, Vec::new(), Origin::Network, None);
+            }
             Err(_) => "the loader's site could not be reached".to_owned(),
         },
     };
@@ -612,5 +637,47 @@ mod tests {
             json_count, KEEP_PER_MC_FILES,
             ".tmp and directory must not evict completed .json cache files"
         );
+    }
+
+    #[tokio::test]
+    async fn per_version_404_and_400_unsupported_statuses_report_none_while_5xx_stays_unavailable()
+    {
+        let (_d, cache) = dir();
+        let f = FakeFetcher::new();
+        f.status("https://meta.quiltmc.org/v3/versions/loader/26.4", 404);
+        f.status("https://meta.fabricmc.net/v2/versions/loader/1.12.2", 400);
+        f.status("https://meta.quiltmc.org/v3/versions/loader/1.21.4", 503);
+        f.status(
+            "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+            404,
+        );
+
+        let quilt_26_4 = options_for(&f, &cache, LoaderKind::Quilt, &mc("26.4"), 10).await;
+        assert_eq!(quilt_26_4.status, Status::None);
+        assert_eq!(quilt_26_4.origin, Some(Origin::Network));
+        assert!(quilt_26_4.error.is_none());
+        assert!(quilt_26_4.versions.is_empty());
+
+        let fabric_112 = options_for(&f, &cache, LoaderKind::Fabric, &mc("1.12.2"), 10).await;
+        assert_eq!(fabric_112.status, Status::None);
+        assert_eq!(fabric_112.origin, Some(Origin::Network));
+        assert!(fabric_112.error.is_none());
+
+        // Cached empty result still reports `None` offline (flagged stale) instead of `Unavailable`.
+        f.fail_all();
+        let quilt_offline = options_for(&f, &cache, LoaderKind::Quilt, &mc("26.4"), 20).await;
+        assert_eq!(quilt_offline.status, Status::None);
+        assert_eq!(quilt_offline.origin, Some(Origin::CacheStale));
+
+        // Server errors on per-version loaders and 404 on global catalogs stay `Unavailable`.
+        f.status("https://meta.quiltmc.org/v3/versions/loader/1.21.4", 503);
+        f.status(
+            "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json",
+            404,
+        );
+        let quilt_503 = options_for(&f, &cache, LoaderKind::Quilt, &mc("1.21.4"), 20).await;
+        assert_eq!(quilt_503.status, Status::Unavailable);
+        let forge_404 = options_for(&f, &cache, LoaderKind::Forge, &mc("1.21.4"), 20).await;
+        assert_eq!(forge_404.status, Status::Unavailable);
     }
 }

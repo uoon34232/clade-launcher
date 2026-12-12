@@ -50,6 +50,41 @@ test.describe("settings", () => {
     await expect.poll(async () => (await backend.state()).ui.soundEnabled).toBe(true);
   });
 
+  test("saves minimize on launch across dialog opens and keeps the last saved value on failure", async ({
+    page,
+    backend,
+    openApp,
+  }) => {
+    await openApp();
+    const dialog = await openSettings(page);
+    const minimize = dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch") });
+    await expect(minimize).toBeChecked();
+    await minimize.press("Space");
+    await expect(minimize).not.toBeChecked();
+    await expect.poll(async () => (await backend.state()).ui.onLaunch).toBe("keep_open");
+
+    await dialog.getByRole("button", { name: text("common.done") }).click();
+    await expect(dialog).toHaveCount(0);
+    await openSettings(page);
+    await expect(minimize).not.toBeChecked();
+
+    await backend.failNext("set_behavior", "unsupported_value");
+    await minimize.click();
+    await expect(dialog.getByRole("alert")).toHaveText(text("error.settings.unsupported_value"));
+    await expect(minimize).not.toBeChecked();
+    expect((await backend.state()).ui.onLaunch).toBe("keep_open");
+
+    await minimize.press("Enter");
+    await expect(minimize).toBeChecked();
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await expect.poll(async () => (await backend.state()).ui.onLaunch).toBe("minimize");
+    expect((await backend.calls("set_behavior")).map((call) => call.args)).toEqual([
+      { onLaunch: "keep_open" },
+      { onLaunch: "minimize" },
+      { onLaunch: "minimize" },
+    ]);
+  });
+
   test("rolls back Language when saving fails", async ({ page, backend, openApp }) => {
     await openApp();
     const dialog = await openSettings(page);
@@ -138,7 +173,7 @@ test.describe("settings", () => {
     expect(after.vault).toEqual(before.vault);
   });
 
-  test("supports Memory Auto reset, Game window mode, and footer ⋯ support actions within 960x600", async ({
+  test("supports Memory Auto reset and footer ⋯ support actions within 960x600", async ({
     page,
     backend,
     openApp,
@@ -159,12 +194,12 @@ test.describe("settings", () => {
     await expect.poll(async () => (await backend.state()).ui.memoryMb).toBeNull();
     await expect(autoBtn).toHaveAttribute("aria-pressed", "true");
 
-    // Game window mode
-    const windowGroup = dialog.getByRole("radiogroup", { name: text("settings.gameWindow") });
-    await windowGroup.getByRole("radio", { name: text("settings.gameWindow.separate") }).click();
-    await expect.poll(async () => (await backend.state()).ui.onLaunch).toBe("keep_open");
-    await windowGroup.getByRole("radio", { name: text("settings.gameWindow.embed") }).click();
-    await expect.poll(async () => (await backend.state()).ui.onLaunch).toBe("embed");
+    await expect(dialog.getByRole("radiogroup", { name: text("settings.gameWindow") })).toHaveCount(
+      0,
+    );
+    const minimize = dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch") });
+    await minimize.click();
+    await expect(minimize).not.toBeChecked();
 
     // Footer ⋯ support menu: square centered icon fill, fully opaque surface (no glass bleed-through),
     // within 960x600, plus Export diagnostics + Open logs + Reset settings
@@ -209,6 +244,8 @@ test.describe("settings", () => {
     await page.getByRole("menuitem", { name: text("settings.resetSettings") }).click();
     await dialog.getByRole("button", { name: text("settings.resetDo") }).click();
     await expect.poll(async () => (await backend.calls("reset_settings")).length).toBe(1);
+    await expect(minimize).toBeChecked();
+    expect((await backend.state()).ui.onLaunch).toBe("minimize");
   });
 });
 

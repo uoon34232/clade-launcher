@@ -69,7 +69,7 @@ pub struct UiSettingsDto {
     pub memory_mb: Option<u32>,
     /// What this machine allows, and what "Automatic" means here, so the UI never guesses.
     pub memory: MemoryInfo,
-    /// `embed`, `keep_open` or `hide`.
+    /// `keep_open`, `minimize` or `hide`. Legacy `embed` reads as `minimize`.
     pub on_launch: String,
     /// `show` or `stay_hidden`.
     pub on_exit: String,
@@ -108,7 +108,7 @@ impl UiSettingsDto {
                 auto: crate::system::auto_memory_mb(total),
                 total,
             },
-            on_launch: s.behavior.on_launch.clone(),
+            on_launch: s.behavior.effective_on_launch().to_owned(),
             on_exit: s.behavior.on_exit.clone(),
             version: crate::update_check::installed_version_tag()
                 .trim_start_matches('v')
@@ -475,7 +475,7 @@ mod tests {
                 onboarding_done: false,
                 memory_mb: None,
                 memory: dto.memory.clone(),
-                on_launch: "embed".into(),
+                on_launch: "minimize".into(),
                 on_exit: "show".into(),
                 version: crate::update_check::installed_version_tag()
                     .trim_start_matches('v')
@@ -484,6 +484,56 @@ mod tests {
         );
         assert!(dto.memory.min <= dto.memory.auto.max(dto.memory.min));
         assert!(dto.memory.min <= dto.memory.max);
+    }
+
+    #[test]
+    fn legacy_embed_uses_the_minimized_default_without_rewriting_the_setting() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let (dto, changed) = st.update(|s| s.set_behavior(Some("embed"), None)).unwrap();
+        assert!(changed);
+        assert_eq!(dto.on_launch, "minimize");
+        let behavior = st.behavior();
+        assert_eq!(behavior.on_launch, "embed");
+        assert!(!behavior.embeds_on_launch());
+        assert!(behavior.minimizes_on_launch());
+        assert_eq!(st.snapshot().on_launch, "minimize");
+    }
+
+    #[test]
+    fn explicit_keep_open_survives_reload_after_the_default_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let (dto, changed) = st
+            .update(|s| s.set_behavior(Some("keep_open"), None))
+            .unwrap();
+        assert!(changed);
+        assert_eq!(dto.on_launch, "keep_open");
+        let saved =
+            LauncherSettings::load_or_default(&d.path().join("data/settings.json")).unwrap();
+        assert!(!saved.behavior.minimizes_on_launch());
+        assert_eq!(saved.behavior.effective_on_launch(), "keep_open");
+    }
+
+    #[test]
+    fn minimize_survives_reload_without_hiding_clade_or_changing_exit_preferences() {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        st.update(|s| s.set_behavior(Some("hide"), Some("stay_hidden")))
+            .unwrap();
+        assert!(!st.behavior().minimizes_on_launch());
+        let (dto, changed) = st
+            .update(|s| s.set_behavior(Some("minimize"), None))
+            .unwrap();
+        assert!(changed);
+        assert_eq!(dto.on_launch, "minimize");
+        assert_eq!(dto.on_exit, "stay_hidden");
+        let saved =
+            LauncherSettings::load_or_default(&d.path().join("data/settings.json")).unwrap();
+        assert!(saved.behavior.minimizes_on_launch());
+        assert!(!saved.behavior.hides_on_launch());
+        assert!(!saved.behavior.embeds_on_launch());
+        assert_eq!(UiSettingsDto::from_settings(&saved), dto);
     }
 
     #[test]

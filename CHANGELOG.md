@@ -8,6 +8,15 @@ Clade follows semantic versioning. Stable `1.x` releases preserve portable folde
 
 ## [Unreleased]
 
+### Added
+
+- **Minimize Clade when Minecraft starts** in Settings. The switch is on by default and can be turned off in Settings.
+
+### Changed
+
+- Temporarily hid **Inside Clade** while resolving Windows drag issues. New and existing embedded-mode configurations launch Minecraft in a separate window without changing profiles or game data.
+- By default, Clade now returns when the last Minecraft session ends, even if you minimized the launcher or clicked **×** during play.
+
 ## [1.0.0] - 2026-12-07
 
 Before you run it: Clade targets **Windows 10 (64-bit) and Windows 11 (64-bit) (`x64`)**. Clade is an open-source portable build and is not code-signed, so Windows SmartScreen may warn about `Clade.exe`, and Windows 11 Smart App Control in enforcement mode may block it completely, with no "Run anyway" option. Please do not disable or bypass Windows security features to run Clade. Report bugs in [GitHub Issues](https://github.com/uoon34232/clade-launcher/issues/new/choose) and never post passwords, sign-in codes, tokens or vault files.

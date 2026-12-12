@@ -102,10 +102,11 @@ describe("parseUiSettings", () => {
     expect(bad.memory.max).toBeGreaterThanOrEqual(bad.memory.min);
     expect(bad.memory.auto).toBeLessThanOrEqual(bad.memory.max);
     expect(bad.memory.total).toBeNull();
-    expect([bad.onLaunch, bad.onExit]).toEqual(["embed", "show"]);
+    expect([bad.onLaunch, bad.onExit]).toEqual(["minimize", "show"]);
     expect(bad.version).toBe("");
     expect(parseUiSettings({ onLaunch: "embed" }).onLaunch).toBe("embed");
     expect(parseUiSettings({ onLaunch: "hide" }).onLaunch).toBe("hide");
+    expect(parseUiSettings({ onLaunch: "minimize" }).onLaunch).toBe("minimize");
   });
 
   it("accepts only the two shipped languages and a well-formed Windows locale name", () => {
@@ -204,6 +205,11 @@ describe("inside the launcher (Tauri)", () => {
     expect(invoke).toHaveBeenCalledWith("set_memory", { mb: null });
     expect(await saveBehavior({ onLaunch: "hide" })).toEqual({ ok: true });
     expect(invoke).toHaveBeenCalledWith("set_behavior", { onLaunch: "hide", onExit: undefined });
+    expect(await saveBehavior({ onLaunch: "minimize" })).toEqual({ ok: true });
+    expect(invoke).toHaveBeenCalledWith("set_behavior", {
+      onLaunch: "minimize",
+      onExit: undefined,
+    });
     expect(await saveBehavior({ onExit: "stay_hidden" })).toEqual({ ok: true });
     expect(invoke).toHaveBeenCalledWith("set_behavior", {
       onLaunch: undefined,
@@ -319,7 +325,7 @@ describe("outside the launcher (plain browser, tests)", () => {
 
   it("updates only the supplied behavior field in memory", async () => {
     expect(await saveBehavior({ onExit: "stay_hidden" })).toEqual({ ok: true });
-    expect(getUiSettings()).toMatchObject({ onLaunch: "embed", onExit: "stay_hidden" });
+    expect(getUiSettings()).toMatchObject({ onLaunch: "minimize", onExit: "stay_hidden" });
 
     expect(await saveBehavior({ onLaunch: "hide" })).toEqual({ ok: true });
     expect(getUiSettings()).toMatchObject({ onLaunch: "hide", onExit: "stay_hidden" });
@@ -410,7 +416,7 @@ describe("the live settings copy", () => {
       ...DEFAULT_UI_SETTINGS,
       memoryMb: null,
       reducedMotion: "system",
-      onLaunch: "embed",
+      onLaunch: "minimize",
       onExit: "show",
       onboardingDone: true,
     });

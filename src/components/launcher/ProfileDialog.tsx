@@ -501,7 +501,7 @@ function Body({
                 align="end"
                 alignItemWithTrigger={false}
                 sideOffset={6}
-                className="max-h-[min(16rem,var(--available-height))] rounded-xl p-1"
+                className="max-h-[min(16rem,var(--available-height))] rounded-xl"
               >
                 {versionOptions.map((e) => (
                   <SelectItem key={e.id} value={e.id} className="rounded-lg py-1.5 pl-2.5">
@@ -579,7 +579,7 @@ function Body({
                 align="end"
                 alignItemWithTrigger={false}
                 sideOffset={6}
-                className="max-h-[min(14rem,var(--available-height))] rounded-xl p-1"
+                className="max-h-[min(14rem,var(--available-height))] rounded-xl"
               >
                 {loaderVersionOffers.map((v) => (
                   <SelectItem key={v.version} value={v.version} className="rounded-lg py-1.5">
@@ -610,7 +610,7 @@ function Body({
         </button>
         <button
           type="button"
-          disabled={verifyDisabled || saving}
+          disabled={verifyDisabled || saving || isDirty}
           onClick={() => {
             playSound("click");
             onVerify();

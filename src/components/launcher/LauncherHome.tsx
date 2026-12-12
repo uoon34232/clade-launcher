@@ -27,7 +27,12 @@ import {
   type LaunchApi,
   type RunState,
 } from "@/lib/launch/api";
-import { profilesApi, type ProfilesApi, type ProfilesSnapshot } from "@/lib/profiles/api";
+import {
+  isTerminalPrepareStage,
+  profilesApi,
+  type ProfilesApi,
+  type ProfilesSnapshot,
+} from "@/lib/profiles/api";
 import { prefersReducedMotion } from "@/lib/motion";
 import { completeOnboarding, inTauri, type UiSettings } from "@/lib/settings/uiSettings";
 import { useUiSettings } from "@/lib/settings/useUiSettings";
@@ -201,7 +206,6 @@ export function LauncherHome({
   const stageRef = useRef<HTMLDivElement>(null);
   const refreshSeqRef = useRef(0);
   const accountsSeqRef = useRef(0);
-  const selectAccountSeqRef = useRef(0);
   const selectProfileSeqRef = useRef(0);
   const switchTimerRef = useRef<number | null>(null);
   useEffect(
@@ -250,37 +254,59 @@ export function LauncherHome({
     }
     let cancelled = false;
     let unlisten: (() => void) | null = null;
-    void api.prepareStatus(selectedId).then(
-      (res) => {
-        if (cancelled) return;
-        if (res.state !== "preparing") {
-          setReloadPreparingId((cur) => (cur === selectedId ? null : cur));
-          return;
+    const clearPreparing = () => setReloadPreparingId((cur) => (cur === selectedId ? null : cur));
+    const checkStatus = () => {
+      void api.prepareStatus!(selectedId).then(
+        (res) => {
+          if (cancelled) return;
+          if (res.state !== "preparing") {
+            clearPreparing();
+            unlisten?.();
+            unlisten = null;
+            return;
+          }
+          setReloadPreparingId(selectedId);
+        },
+        () => {
+          if (!cancelled) clearPreparing();
+        },
+      );
+    };
+    // Subscribe before checking status so a terminal progress event emitted right after
+    // `prepareStatus` answers `"preparing"` can never be missed.
+    void api
+      .onPrepareProgress((p) => {
+        if (cancelled || p.instanceId !== selectedId) return;
+        if (isTerminalPrepareStage(p.stage)) {
+          clearPreparing();
+          unlisten?.();
+          unlisten = null;
+          refresh();
         }
-        setReloadPreparingId(selectedId);
-        void api
-          .onPrepareProgress((p) => {
-            if (cancelled || p.instanceId !== selectedId) return;
-            if (p.stage === "done") {
-              setReloadPreparingId((cur) => (cur === selectedId ? null : cur));
-              refresh();
-            }
-          })
-          .then(
-            (stop) => {
-              if (cancelled) stop();
-              else unlisten = stop;
-            },
-            () => undefined,
-          );
-      },
-      () => undefined,
-    );
+      })
+      .then(
+        (stop) => {
+          if (cancelled) {
+            stop();
+            return;
+          }
+          unlisten = stop;
+          checkStatus();
+        },
+        () => {
+          if (!cancelled) clearPreparing();
+        },
+      );
     return () => {
       cancelled = true;
       unlisten?.();
     };
   }, [api, selectedId, selectedReady, surface.kind, refresh]);
+
+  const applyAccounts = useCallback((snap: AccountsSnapshot) => {
+    accountsSeqRef.current += 1;
+    setAccounts(snap);
+  }, []);
 
   const refreshAccounts = useCallback(() => {
     const seq = ++accountsSeqRef.current;
@@ -471,14 +497,14 @@ export function LauncherHome({
 
   // Choosing an account changes who plays, never what is played: no profile is touched.
   const selectAccount = (id: string) => {
-    const seq = ++selectAccountSeqRef.current;
+    const seq = ++accountsSeqRef.current;
     setAccounts((a) => ({ ...a, active: id }));
     accountsClient.select(id).then(
       (snap) => {
-        if (selectAccountSeqRef.current === seq) setAccounts(snap);
+        if (accountsSeqRef.current === seq) setAccounts(snap);
       },
       () => {
-        if (selectAccountSeqRef.current === seq) refreshAccounts();
+        if (accountsSeqRef.current === seq) refreshAccounts();
       },
     );
   };
@@ -874,7 +900,7 @@ export function LauncherHome({
                 }}
                 onOpenLogs={(id) => void launchClient.openLogs(id).catch(() => undefined)}
                 onVaultReset={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   // "Start fresh" archived the old vault: the account must sign in again before it can play.
                   setProblem((cur) =>
                     cur?.kind === "refused"
@@ -897,10 +923,10 @@ export function LauncherHome({
                 onOpenChange={(o) => !o && close()}
                 account={signingIn ? { id: signingIn.id, username: signingIn.username } : null}
                 onSignedIn={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   close();
                 }}
-                onVaultReset={setAccounts}
+                onVaultReset={applyAccounts}
                 api={accountsClient}
               />
             )}
@@ -911,10 +937,10 @@ export function LauncherHome({
                 onClose={close}
                 onSignInAgain={(id) => switchSurface({ kind: "sign-in", accountId: id })}
                 onRemoved={(snapshot) => {
-                  setAccounts(snapshot);
+                  applyAccounts(snapshot);
                   close();
                 }}
-                onVaultReset={setAccounts}
+                onVaultReset={applyAccounts}
                 api={accountsClient}
               />
             )}

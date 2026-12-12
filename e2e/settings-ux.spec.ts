@@ -62,6 +62,9 @@ test.describe("minimalist settings sheet", () => {
     await expect(dialog.getByRole("radiogroup", { name: text("settings.theme") })).toBeVisible();
     await expect(dialog.getByRole("switch", { name: text("settings.soundShort") })).toBeVisible();
     await expect(
+      dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch"), exact: true }),
+    ).toBeVisible();
+    await expect(
       dialog.getByRole("slider", { name: text("settings.memory.slider") }),
     ).toBeVisible();
     await expect(dialog.getByRole("button", { name: text("settings.openFolder") })).toBeVisible();
@@ -78,6 +81,9 @@ test.describe("minimalist settings sheet", () => {
     ).toBeVisible();
     await expect(
       ruDialog.getByRole("switch", { name: textRu("settings.soundShort") }),
+    ).toBeVisible();
+    await expect(
+      ruDialog.getByRole("switch", { name: textRu("settings.minimizeOnLaunch"), exact: true }),
     ).toBeVisible();
     await expect(
       ruDialog.getByRole("slider", { name: textRu("settings.memory.slider") }),
@@ -264,11 +270,22 @@ test.describe("settings persistence", () => {
     await slider.focus();
     await page.keyboard.press("ArrowRight");
     await expect.poll(async () => (await backend.state()).ui.memoryMb).toBe(4352);
+    await dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch") }).click();
+    await expect.poll(async () => (await backend.state()).ui.onLaunch).toBe("keep_open");
     await dialog.getByRole("radio", { name: "Русский" }).click();
     await expect.poll(async () => (await backend.state()).ui.language).toBe("ru");
+    await expect(
+      dialog.getByRole("switch", { name: textRu("settings.minimizeOnLaunch") }),
+    ).not.toBeChecked();
 
     const commands = (await backend.calls()).map((c) => c.cmd);
-    for (const sent of ["set_sound_settings", "set_theme", "set_memory", "set_language"]) {
+    for (const sent of [
+      "set_sound_settings",
+      "set_theme",
+      "set_memory",
+      "set_behavior",
+      "set_language",
+    ]) {
       expect(commands, sent).toContain(sent);
     }
     const stored = await page.evaluate(async () => ({

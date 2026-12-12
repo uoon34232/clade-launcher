@@ -288,6 +288,46 @@ describe("account menu in the dock", () => {
     await waitFor(() => expect(accounts.list).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByRole("button", { name: /Account: Alex/ })).toBeTruthy());
   });
+
+  it("ignores a stale background refresh that finishes after switching accounts", async () => {
+    let fireChanged: (() => void) | null = null;
+    const base = makeAccounts(two);
+    const accounts = {
+      ...base,
+      onChanged: vi.fn((cb: () => void) => {
+        fireChanged = cb;
+        return Promise.resolve(() => {
+          fireChanged = null;
+        });
+      }),
+    };
+    render(<LauncherHome api={makeProfiles()} accountsClient={accounts} />);
+    await flush();
+
+    // Start a background refresh (e.g. avatar sync) that still carries old active="a".
+    let resolveStaleList!: (snap: AccountsSnapshot) => void;
+    accounts.list.mockImplementationOnce(
+      () =>
+        new Promise<AccountsSnapshot>((resolve) => {
+          resolveStaleList = resolve;
+        }),
+    );
+    act(() => fireChanged?.());
+    await waitFor(() => expect(accounts.list).toHaveBeenCalledTimes(2));
+
+    // User switches to Blake while the stale background list() is still in flight.
+    await openMenu();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Blake/ }));
+    await waitFor(() => expect(accounts.select).toHaveBeenCalledWith("b"));
+    expect(screen.getByRole("button", { name: /Account: Blake/ })).toBeTruthy();
+
+    // The older list() resolves late with active="a": must never overwrite Blake.
+    await act(async () => {
+      resolveStaleList({ ...two, active: "a" });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: /Account: Blake/ })).toBeTruthy();
+  });
 });
 
 const casey: AccountsSnapshot = {

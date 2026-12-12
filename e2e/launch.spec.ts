@@ -1,6 +1,6 @@
 import { BLAKE, CREATIVE, DEFAULT_CONFIG, SURVIVAL } from "./support/fixtures";
 import { expect, test } from "./support/test";
-import { dock, playButton, profileTrigger, settingsButton, text } from "./support/ui";
+import { dock, openSettings, playButton, profileTrigger, settingsButton, text } from "./support/ui";
 
 // These tests cover the launch UI lifecycle against the fake backend. The real process handling,
 // the command line and the pre-launch checks are covered by the Rust tests.
@@ -558,32 +558,44 @@ test.describe("a profile's files and its game exclude each other", () => {
 });
 
 test.describe("non-embed launch modes", () => {
-  test.describe("keep_open", () => {
-    test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, onLaunch: "keep_open" } } });
+  // The fake covers the saved preference and dock lifecycle, not native window visibility.
+  for (const onLaunch of ["keep_open", "minimize"] as const) {
+    test.describe(onLaunch, () => {
+      test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, onLaunch } } });
 
-    test("never mounts the embed launch veil and keeps the dock intact", async ({
-      page,
-      backend,
-      openApp,
-    }) => {
-      await openApp();
-      await playButton(page).click();
-      await expect(playButton(page)).toHaveText(text("play.launching"));
-      await expect(page.getByTestId("game-stage-launching")).toHaveCount(0);
-      await expect(page.getByTestId("game-stage")).toHaveAttribute("aria-hidden", "true");
+      test("hydrates the switch and runs the separate game without an embed veil", async ({
+        page,
+        backend,
+        openApp,
+      }) => {
+        await openApp();
+        const dialog = await openSettings(page);
+        await expect(
+          dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch") }),
+        ).toBeChecked({ checked: onLaunch === "minimize" });
+        await dialog.getByRole("button", { name: text("common.done") }).click();
+        await expect(dialog).toHaveCount(0);
+        expect(await backend.calls("set_behavior")).toHaveLength(0);
 
-      await backend.playing("survival");
-      await expect(dock(page)).toBeVisible();
-      await expect(playButton(page)).toHaveText(text("play.playing"));
-      await expect(playButton(page)).toBeDisabled();
-      await expect(page.getByTestId("game-stage-launching")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: text("window.maximize") })).toHaveCount(0);
+        await playButton(page).click();
+        await expect(playButton(page)).toHaveText(text("play.launching"));
+        await expect(page.getByTestId("game-stage-launching")).toHaveCount(0);
+        await expect(page.getByTestId("game-stage")).toHaveAttribute("aria-hidden", "true");
+        expect((await backend.state()).embed).toMatchObject({ active: false, watching: false });
 
-      await backend.stopped("survival", { kind: "normal", reason: "closed", code: 0 });
-      await expect(playButton(page)).toHaveText(text("play.play"));
-      await expect(playButton(page)).toBeEnabled();
+        await backend.playing("survival");
+        await expect(dock(page)).toBeVisible();
+        await expect(playButton(page)).toHaveText(text("play.playing"));
+        await expect(playButton(page)).toBeDisabled();
+        await expect(page.getByTestId("game-stage-launching")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: text("window.maximize") })).toHaveCount(0);
+
+        await backend.stopped("survival", { kind: "normal", reason: "closed", code: 0 });
+        await expect(playButton(page)).toHaveText(text("play.play"));
+        await expect(playButton(page)).toBeEnabled();
+      });
     });
-  });
+  }
 
   test.describe("hide", () => {
     test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, onLaunch: "hide" } } });
@@ -607,6 +619,8 @@ test.describe("non-embed launch modes", () => {
 });
 
 test.describe("framed game mode (inside Clade)", () => {
+  // Retain coverage for the dormant UI without making it the release default.
+  test.use({ backendConfig: { ui: { ...DEFAULT_CONFIG.ui, onLaunch: "embed" } } });
   test("hides the main menu, shows the framed stage with Maximize/Restore, and restores on exit", async ({
     page,
     backend,
@@ -784,7 +798,7 @@ test.describe("framed game mode (inside Clade)", () => {
 test.describe("framed game mode with reduced motion", () => {
   test.use({
     backendConfig: {
-      ui: { ...DEFAULT_CONFIG.ui, reducedMotion: "on" },
+      ui: { ...DEFAULT_CONFIG.ui, reducedMotion: "on", onLaunch: "embed" },
     },
   });
 

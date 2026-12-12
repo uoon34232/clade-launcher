@@ -279,9 +279,9 @@ There is **no offline, guest or cracked mode**, and none must be added.
 
 **Lifecycle.** The first Play click reserves the profile, so duplicate clicks and a second launch of the same profile are refused, while other profiles are independent. The button goes Play, Launching, Playing (once the process has been alive for a few seconds; one that dies sooner counts as failed to start), then back to Play. The supervisor is an independent task that does not depend on the window.
 
-**Closing Clade during a game** depends on the active `Game window` setting (`behavior.on_launch`; there is no tray icon or background service). Under `Separate` (`keep_open`, or in `embed` before the game window attaches), closing Clade hides the window instead of quitting, keeps the game and playtime tracking running, and exits once the last running game ends. In the default `Inside Clade` (`embed`) mode once the game window is attached inside Clade's frame, the first close request (`game_embed::request_close_or_detach`) keeps Clade open and sends a graceful close signal to the embedded game window so Minecraft can save and close cleanly; a second close click (or hung-JVM detach protection if the game stops pumping Win32 messages) detaches the game cleanly to a standalone window without blocking Clade's UI thread and hides Clade until the game exits. Starting Clade again wakes a hidden window, and if Clade itself is killed, the game keeps running and the next start banks the journalled playtime.
+**Closing Clade during a game** hides the launcher without stopping Minecraft or playtime tracking. Starting `Clade.exe` again brings back the same window. By default, when the last game ends, Clade restores the launcher from the taskbar or shows it again if the player clicked **×**. A normal exit leaves an already open, non-minimized window alone. With no game running, **×** quits Clade normally. If Clade itself is killed, the game keeps running and the next start banks journalled playtime.
 
-**A failure is always shown.** If the game could not be started or ends abnormally, Clade's window always comes back (shown, restored if minimized, focused) so the launch-failure or "Minecraft stopped" dialog can be read; a window preference never hides an error. The one exception is unchanged: if the person closed Clade's window during the game, Clade finishes quitting when the game ends.
+**Launch failures and crashes.** If the last game fails to start or ends abnormally, Clade shows, restores and focuses its window for the launch-failure or "Minecraft stopped" dialog, even after **×** or with `stay_hidden`. While another game is running, Clade leaves the window alone.
 
 **Logs and exit summaries.** Each session writes `logs/games/<profile>/<time>.log` (redacted header, all output, a footer with exit code and duration; size-capped, newest ten kept). The exit is classified from the last lines into a short reason code (wrong Java version, out of memory, native library failure, mod loader error and so on). The backend sends only the code, and the UI words it in the selected language.
 
@@ -381,7 +381,7 @@ Settings are presented in a **single compact sheet** (there is no `Simple` / `Ad
 - **Theme** (`Auto` following Windows, `Light` Warm Paper, or `Dark` Graphite Paper)
 - **Sounds** switch
 - **Memory** slider with a compact **`Auto`** button (`null` automatic per-PC RAM policy vs a fixed MiB limit)
-- **Game window** (**Inside Clade** framed Win32 embed vs **Separate** standalone window)
+- **Minimize Clade when Minecraft starts** switch (on by default)
 
 The Settings footer holds **`Folder`** (opens the portable Clade root), **`v1.0.0 · Update`** (manual GitHub release check + SHA-256 verified in-app portable update with stable-channel pre-release filtering, Defender lock retries, and a single `role="status"` live region), a quiet **`⋯`** (**More actions**) menu containing **Export diagnostics** (redacted ZIP under `logs/diagnostics/`), **Delete archived vaults** (shown when `data/retired-vaults/` is non-empty), and **Reset settings**, plus the interactive cat easter egg and **Done**. Controls are disabled while a destructive confirmation is open or an update is downloading or applying. Global Settings has no Java-path, network-proxy, or telemetry options.
 
@@ -402,7 +402,7 @@ Everything is stored by the Rust settings service in `data/settings.json` and no
     "onboarding_done": true
   },
   "minecraft": { "memory_mb": null },
-  "behavior": { "on_launch": "embed" }
+  "behavior": { "on_launch": "minimize", "on_exit": "show" }
 }
 ```
 
@@ -412,11 +412,12 @@ Everything is stored by the Rust settings service in `data/settings.json` and no
 | `ui.theme`            | `system`, `light`, `dark` | `system`           | Exposed as `Auto`, `Light`, `Dark`; `system` follows Windows Light/Dark app mode (`DWMWA_USE_IMMERSIVE_DARK_MODE` + WebView `prefers-color-scheme`).                        |
 | `ui.onboarding_done`  | `true`, `false`           | `false`            | Set once the first-run introduction is finished or skipped. It lives in the portable folder, so moving the folder keeps it.                                                 |
 | `minecraft.memory_mb` | a number or `null`        | `null` (automatic) | Global game memory in MiB (`Auto` when `null`). Stored values stay portable (`1024..=32768` in 256 MiB steps) and are clamped at launch time to this PC's safe RAM ceiling. |
-| `behavior.on_launch`  | `embed`, `keep_open`      | `embed`            | Exposed as `Inside Clade` (`embed`) and `Separate` (`keep_open`); unknown or retired values are repaired cleanly on load.                                                   |
+| `behavior.on_launch`  | `keep_open`, `minimize`   | `minimize`         | The switch writes `keep_open` (off) or `minimize` (on). Legacy `embed` and `hide` values are still accepted.                                                                |
+| `behavior.on_exit`    | `show`, `stay_hidden`     | `show`             | On normal exit, legacy `stay_hidden` leaves Clade minimized or quits it if auto-hidden. Closing Clade with **×** during play still brings it back on exit.                  |
 
 The frontend reads settings once at start (`get_ui_settings`, which also reports the memory limits for this computer, what `Auto` means here, and the application version from compile-time `CLADE_RELEASE_TAG` when set—falling back to `CARGO_PKG_VERSION` from `Cargo.toml`) and writes through small commands (`set_sound_settings`, `set_language`, `set_theme`, `set_memory`, `set_behavior`, `complete_onboarding`, and `reset_settings`). Each change is announced on the `ui-settings-changed` event, so the UI stays in sync. Refusals are coded errors (`invalid_memory` with the allowed range, `unsupported_value`, `storage`) that the interface words in the current language.
 
-**Reset settings** (under Settings -> `⋯` -> **Reset settings**) puts the preferences above back to their defaults (sound, language, theme back to `Auto` / `system`, memory back to `Auto`, game window back to `Inside Clade`). It deliberately keeps `ui.onboarding_done`, the selected profile, the last headline and the download concurrency, and it cannot touch profiles, accounts, the vault, Minecraft files or playtime, because none of them is stored in this file.
+**Reset settings** (under Settings -> `⋯` -> **Reset settings**) puts the preferences above back to their defaults (sound, language, theme back to `Auto` / `system`, memory back to `Auto`, automatic minimization on). It deliberately keeps `ui.onboarding_done`, the selected profile, the last headline and the download concurrency, and it cannot touch profiles, accounts, the vault, Minecraft files or playtime, because none of them is stored in this file.
 
 ### Reduced motion
 
@@ -432,7 +433,9 @@ The memory used for a launch is the global value from Settings (`minecraft.memor
 
 ### Window behavior around a game
 
-By default (`behavior.on_launch = "embed"`), **Inside Clade** keeps Clade's frameless host window open as the outer frame: once Minecraft creates its native window, Rust frames it as an owned borderless top-level `WS_POPUP` (`GWLP_HWNDPARENT` set to the host HWND, without `WS_CHILD` so GLFW active-window and cursor lock resume cleanly) placed flush below Clade's 44px `WRY_WEBVIEW` header strip, clipped to **`8dp` rounded bottom corners** via a Win32 window region (`HRGN` from `CreateRoundRectRgn` / `SetWindowRgn`), and coordinated with DWM window animations. While a game is framed inside Clade, the main menu hides and only the top header strip (product title plus Minimize, Maximize/Restore, and Close) and warm background margins remain visible; Maximize/Restore expands the host to the monitor work area in Rust (`toggle_game_maximize`) without triggering DWM's duplicate native caption buttons, exiting `F11` fullscreen inside framed mode restores the Windows taskbar cleanly, and exiting the game restores Clade's pre-attach window geometry. Under **Separate** (`behavior.on_launch = "keep_open"`), Minecraft opens in a standalone window while Clade stays usable. Closing Clade while a game runs in `Separate` hides Clade and finishes quitting once the game exits; in `Inside Clade`, the first close click asks the embedded game window to save and close cleanly, while a second close click (or hung-JVM detach protection if the JVM is unresponsive) detaches the game to a standalone window and hides Clade until the game exits.
+Minecraft runs in its own window. By default, Clade minimizes to the taskbar (`minimize`) and can be restored while you play. Turning off **Minimize Clade when Minecraft starts** leaves Clade open (`keep_open`). The switch changes only `on_launch`, not the window's behavior when the last game exits.
+
+The native framed-window implementation remains in `game_embed.rs`, but Clade neither launches nor reattaches an embedded game. A saved `embed` value behaves as `minimize`. A saved `hide` value still hides the launcher rather than minimizing it. Reading these legacy settings does not rewrite them.
 
 ### First-run introduction
 

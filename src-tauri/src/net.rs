@@ -546,6 +546,12 @@ pub mod testing {
                 Err(FetchError::Network("offline (test)".into())),
             );
         }
+        pub fn status(&self, url: &str, code: u16) {
+            self.routes
+                .lock()
+                .unwrap()
+                .insert(url.to_owned(), Err(FetchError::Status(code)));
+        }
         pub fn fail_all(&self) {
             self.routes.lock().unwrap().clear();
         }

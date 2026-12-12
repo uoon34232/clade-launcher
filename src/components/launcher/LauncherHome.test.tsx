@@ -10,7 +10,7 @@ import type {
   VersionCatalog,
 } from "@/lib/profiles/api";
 import { BackendError } from "@/lib/ipc";
-import { resetUiSettings } from "@/lib/settings/uiSettings";
+import { resetUiSettings, saveBehavior } from "@/lib/settings/uiSettings";
 import { LauncherHome } from "./LauncherHome";
 import { READY_ACCOUNTS, readyAccountsClient } from "@/test/testAccounts";
 
@@ -350,6 +350,7 @@ describe("LauncherHome", () => {
   });
 
   it("tracks framed embed mode: stage bounds, launching veil, modal dismissal and maximize", async () => {
+    await saveBehavior({ onLaunch: "embed" });
     (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
       left: 0,

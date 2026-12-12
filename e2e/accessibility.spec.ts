@@ -94,9 +94,7 @@ test.describe("modal basics", () => {
     const soundSwitch = dialog.getByRole("switch", { name: text("settings.soundShort") });
     const memorySlider = dialog.getByRole("slider", { name: text("settings.memory.slider") });
     const autoMemoryBtn = dialog.getByRole("button", { name: text("settings.memory.autoShort") });
-    const gameWindowEmbedRadio = dialog
-      .getByRole("radiogroup", { name: text("settings.gameWindow") })
-      .getByRole("radio", { name: text("settings.gameWindow.embed") });
+    const minimizeSwitch = dialog.getByRole("switch", { name: text("settings.minimizeOnLaunch") });
     const openFolderBtn = dialog.getByRole("button", { name: text("settings.openFolder") });
     const checkUpdatesBtn = dialog.getByRole("button", {
       name: text("settings.updateWithVersion", { version: "0.1.0" }),
@@ -111,7 +109,7 @@ test.describe("modal basics", () => {
       soundSwitch,
       memorySlider,
       autoMemoryBtn,
-      gameWindowEmbedRadio,
+      minimizeSwitch,
       openFolderBtn,
       checkUpdatesBtn,
       moreActionsBtn,
@@ -510,18 +508,10 @@ test.describe("remaining modal keyboard flows", () => {
 
     const cancelBtn = dialog.getByRole("button", { name: text("common.cancel") });
     const saveBtn = dialog.getByRole("button", { name: text("profileModal.save") });
+    await expect(verifyBtn).toBeDisabled();
     await expectTabOrder(
       page,
-      [
-        nameInput,
-        snapshotsBtn,
-        versionCombo,
-        openFolderBtn,
-        verifyBtn,
-        removeBtn,
-        cancelBtn,
-        saveBtn,
-      ],
+      [nameInput, snapshotsBtn, versionCombo, openFolderBtn, removeBtn, cancelBtn, saveBtn],
       2,
     );
 

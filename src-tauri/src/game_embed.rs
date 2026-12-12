@@ -1978,9 +1978,9 @@ fn restore_full_webview(
 
         if visible {
             win32::focus_webview_if_foreground(host_hwnd, &controller);
-            win32::redraw_all(host_hwnd);
             crate::webview::resume_window(&app_clone);
-            crate::glass::refresh(&app_clone);
+            crate::glass::reapply(&app_clone);
+            win32::redraw_all(host_hwnd);
         }
         if emit_inactive {
             let _ = app_clone.emit(EMBED_EVENT, GameEmbedStatus::default());

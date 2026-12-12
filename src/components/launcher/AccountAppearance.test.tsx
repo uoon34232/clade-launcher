@@ -398,4 +398,54 @@ describe("account appearance", () => {
     // u=1, v=1, uw=10, vh=16 with s = 66 / 22 = 3 -> viewBox="3 3 30 48"
     expect(frontSvg.getAttribute("viewBox")).toBe("3 3 30 48");
   });
+
+  it("retries the failed skin upload or model change instead of only reloading appearance", async () => {
+    const customLook: Appearance = {
+      skinModel: "slim",
+      hasCustomSkin: true,
+      capes: [{ id: CAPE, alias: "Migrator", active: false }],
+    };
+    const setSkin = vi
+      .fn<ReturnType<typeof readyAccountsClient>["setSkin"]>()
+      .mockRejectedValueOnce(new BackendError("offline", "offline"))
+      .mockResolvedValueOnce({ ...customLook, skinModel: "slim" });
+    const setSkinModel = vi
+      .fn<NonNullable<ReturnType<typeof readyAccountsClient>["setSkinModel"]>>()
+      .mockRejectedValueOnce(new BackendError("offline", "offline"))
+      .mockResolvedValueOnce({ ...customLook, skinModel: "classic" });
+    const appearance = vi.fn(() => Promise.resolve(customLook));
+    const { api } = setup({ appearance, setSkin, setSkinModel });
+    await screen.findByText("Migrator");
+    expect(api.appearance).toHaveBeenCalledTimes(1);
+
+    // 1. Failed skin upload -> Try again retries setSkin with the same bytes and model.
+    choose("retry-skin.png", 40);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Connect to the internet to change your Minecraft appearance.",
+    );
+    expect(api.setSkin).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(api.setSkin).toHaveBeenCalledTimes(2));
+    expect(api.appearance).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+    // 2. Failed skin model toggle -> Try again retries setSkinModel instead of reloading.
+    fireEvent.click(screen.getByRole("radio", { name: "Classic" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Connect to the internet to change your Minecraft appearance.",
+    );
+    expect(api.setSkinModel).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("radio", { name: "Slim" }).getAttribute("aria-checked")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(api.setSkinModel).toHaveBeenCalledTimes(2));
+    expect(api.setSkinModel).toHaveBeenLastCalledWith("acc", "classic");
+    expect(api.appearance).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "Classic" }).getAttribute("aria-checked")).toBe(
+        "true",
+      ),
+    );
+  });
 });

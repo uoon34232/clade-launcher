@@ -405,6 +405,67 @@ pub fn runtime_version() -> Result<String, String> {
     wry::webview_version().map_err(|e| e.to_string())
 }
 
+/// Tracks whether the main WebView2 instance was throttled or suspended so `resume_window` can
+/// skip cross-process COM calls on focus events when WebView2 is already active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum WebViewSleepState {
+    Active = 0,
+    Throttled = 1,
+    Suspended = 2,
+}
+
+impl WebViewSleepState {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Throttled,
+            2 => Self::Suspended,
+            _ => Self::Active,
+        }
+    }
+}
+
+struct WebViewSleepTracker {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl WebViewSleepTracker {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(WebViewSleepState::Active as u8),
+        }
+    }
+
+    fn mark_suspended(&self) {
+        self.state.store(
+            WebViewSleepState::Suspended as u8,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    fn mark_throttled(&self) {
+        let _ = self.state.compare_exchange(
+            WebViewSleepState::Active as u8,
+            WebViewSleepState::Throttled as u8,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn take_paused_for_resume(&self) -> Option<WebViewSleepState> {
+        let prev = WebViewSleepState::from_u8(self.state.swap(
+            WebViewSleepState::Active as u8,
+            std::sync::atomic::Ordering::AcqRel,
+        ));
+        match prev {
+            WebViewSleepState::Active => None,
+            paused => Some(paused),
+        }
+    }
+}
+
+static MAIN_WEBVIEW_SLEEP: WebViewSleepTracker = WebViewSleepTracker::new();
+
 /// Suspends the hidden WebView2 instance so Chromium drops its working set and stops timers/GPU
 /// activity while Minecraft runs with the launcher window hidden.
 pub fn suspend_hidden_window(app: &tauri::AppHandle) {
@@ -422,6 +483,7 @@ pub fn suspend_hidden_window(app: &tauri::AppHandle) {
     let Some(hwnd_raw) = window.hwnd().ok().map(|h| h.0 as isize).filter(|&h| h != 0) else {
         return;
     };
+    MAIN_WEBVIEW_SLEEP.mark_suspended();
     let _ = window.with_webview(move |webview| {
         let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
         // SAFETY: `with_webview` runs on the main UI STA thread owning `hwnd` and `controller`;
@@ -464,6 +526,7 @@ pub fn throttle_unfocused_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    MAIN_WEBVIEW_SLEEP.mark_throttled();
     let _ = window.with_webview(|webview| {
         let controller = webview.controller();
         // SAFETY: `with_webview` runs on the main UI STA thread owning the controller.
@@ -479,8 +542,10 @@ pub fn throttle_unfocused_window(app: &tauri::AppHandle) {
 }
 
 /// Restores normal memory usage, resumes from suspension, and marks the WebView2 controller
-/// visible again when the launcher window returns to the screen.
-pub fn resume_window(app: &tauri::AppHandle) {
+/// visible again when the launcher window returns from a throttled or suspended state.
+/// Returns `true` if a resume/unthrottle COM call was actually scheduled, or `false` when WebView2
+/// was already active.
+pub fn resume_window(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -488,15 +553,20 @@ pub fn resume_window(app: &tauri::AppHandle) {
     use windows_core::Interface;
 
     let Some(window) = app.get_webview_window("main") else {
-        return;
+        return false;
     };
-    let _ = window.with_webview(|webview| {
+    let Some(paused) = MAIN_WEBVIEW_SLEEP.take_paused_for_resume() else {
+        return false;
+    };
+    let _ = window.with_webview(move |webview| {
         let controller = webview.controller();
         // SAFETY: `with_webview` runs on the main UI STA thread owning the controller.
         if let Ok(core) = unsafe { controller.CoreWebView2() } {
-            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                unsafe {
-                    let _ = wv3.Resume();
+            if paused == WebViewSleepState::Suspended {
+                if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                    unsafe {
+                        let _ = wv3.Resume();
+                    }
                 }
             }
             if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
@@ -506,10 +576,13 @@ pub fn resume_window(app: &tauri::AppHandle) {
                 }
             }
         }
-        unsafe {
-            let _ = controller.SetIsVisible(true);
+        if paused == WebViewSleepState::Suspended {
+            unsafe {
+                let _ = controller.SetIsVisible(true);
+            }
         }
     });
+    true
 }
 
 /// Disposable Chromium component-updater and telemetry directories inside `data/webview2/EBWebView`
@@ -1052,5 +1125,27 @@ mod tests {
         assert!(shaders.join("data_1").is_file());
         assert!(default_profile.join("Preferences").is_file());
         assert!(eb.join("Local State").is_file());
+    }
+
+    #[test]
+    fn sleep_tracker_skips_resume_when_active_and_preserves_suspended_over_throttled() {
+        let tracker = WebViewSleepTracker::new();
+        assert_eq!(tracker.take_paused_for_resume(), None);
+
+        tracker.mark_throttled();
+        assert_eq!(
+            tracker.take_paused_for_resume(),
+            Some(WebViewSleepState::Throttled)
+        );
+        assert_eq!(tracker.take_paused_for_resume(), None);
+
+        tracker.mark_suspended();
+        // A late throttle call must never downgrade Suspended back to Throttled.
+        tracker.mark_throttled();
+        assert_eq!(
+            tracker.take_paused_for_resume(),
+            Some(WebViewSleepState::Suspended)
+        );
+        assert_eq!(tracker.take_paused_for_resume(), None);
     }
 }

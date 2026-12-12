@@ -265,6 +265,19 @@ impl SkinCache {
         }
     }
 
+    /// Returns the cached raw PNG bytes for `uuid` when `.have` matches `expected_id`.
+    pub fn cached_bytes(&self, uuid: &str, expected_id: &str) -> Option<Vec<u8>> {
+        let stem = Self::stem(uuid)?;
+        let lock = self.lock_for(&stem);
+        let _guard = lock_mutex(&lock);
+        if Self::read_text_path(&self.path_for(&stem, "have")).as_deref() != Some(expected_id) {
+            return None;
+        }
+        let bytes = read_bounded(&self.path_for(&stem, "png"), MAX_BYTES as u64).ok()?;
+        skin_size(&bytes)?;
+        Some(bytes)
+    }
+
     async fn sync_planned_with_progress<F: Fetcher>(
         &self,
         fetcher: &F,

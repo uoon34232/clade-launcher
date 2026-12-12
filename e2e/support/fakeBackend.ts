@@ -559,7 +559,7 @@ function install(cfg: BackendConfig): void {
         return null;
       }
       case "set_behavior":
-        if (args.onLaunch) state.ui.onLaunch = args.onLaunch as "embed" | "keep_open" | "hide";
+        if (args.onLaunch) state.ui.onLaunch = args.onLaunch as typeof state.ui.onLaunch;
         if (args.onExit) state.ui.onExit = args.onExit as "show" | "stay_hidden";
         announce();
         return null;
@@ -576,7 +576,7 @@ function install(cfg: BackendConfig): void {
         state.ui.reducedMotion = "system";
         state.ui.transparency = "system";
         state.ui.memoryMb = null;
-        state.ui.onLaunch = "embed";
+        state.ui.onLaunch = "minimize";
         state.ui.onExit = "show";
         announce();
         announceGlass();

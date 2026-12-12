@@ -40,7 +40,7 @@ pub const MOTION_MODES: [&str; 3] = ["system", "on", "off"];
 /// "Transparency effects" preference, always try it, or never use it.
 pub const TRANSPARENCY_MODES: [&str; 3] = ["system", "on", "off"];
 /// What Clade does with its window when Minecraft starts.
-pub const ON_LAUNCH_MODES: [&str; 3] = ["embed", "keep_open", "hide"];
+pub const ON_LAUNCH_MODES: [&str; 4] = ["embed", "keep_open", "minimize", "hide"];
 /// What Clade does with its window when Minecraft closes.
 pub const ON_EXIT_MODES: [&str; 2] = ["show", "stay_hidden"];
 
@@ -103,7 +103,7 @@ impl MinecraftPrefs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorPrefs {
-    /// `embed`, `keep_open` or `hide`.
+    /// `keep_open`, `minimize`, `hide` or the legacy `embed` value.
     pub on_launch: String,
     /// `show` or `stay_hidden`.
     pub on_exit: String,
@@ -112,7 +112,7 @@ pub struct BehaviorPrefs {
 impl Default for BehaviorPrefs {
     fn default() -> Self {
         Self {
-            on_launch: "embed".to_owned(),
+            on_launch: "minimize".to_owned(),
             on_exit: "show".to_owned(),
         }
     }
@@ -128,8 +128,20 @@ impl BehaviorPrefs {
         }
     }
 
+    /// Keep old portable settings readable without exposing framed mode in this release.
+    pub fn effective_on_launch(&self) -> &str {
+        match self.on_launch.as_str() {
+            "embed" => "minimize",
+            mode => mode,
+        }
+    }
+
     pub fn embeds_on_launch(&self) -> bool {
-        self.on_launch == "embed"
+        self.effective_on_launch() == "embed"
+    }
+
+    pub fn minimizes_on_launch(&self) -> bool {
+        self.effective_on_launch() == "minimize"
     }
 
     pub fn hides_on_launch(&self) -> bool {
@@ -771,7 +783,7 @@ mod tests {
             "an old folder shows the introduction once"
         );
         assert_eq!(s.minecraft, MinecraftPrefs { memory_mb: None });
-        assert_eq!(s.behavior.on_launch, "embed");
+        assert_eq!(s.behavior.on_launch, "minimize");
         assert_eq!(s.behavior.on_exit, "show");
         // what was there is untouched
         assert!(!s.ui.sound.enabled && s.ui.language.as_deref() == Some("ru"));
@@ -907,7 +919,7 @@ mod tests {
     #[test]
     fn behavior_and_motion_reject_unknown_values() {
         let mut s = LauncherSettings::default();
-        assert!(!s.set_behavior(Some("minimize"), None));
+        assert!(!s.set_behavior(Some("unknown"), None));
         assert!(!s.set_behavior(None, Some("quit")));
         assert!(!s.set_reduced_motion("sometimes"));
         assert_eq!(
@@ -919,16 +931,20 @@ mod tests {
         fs::write(&p, r#"{"behavior":{"on_launch":"explode","on_exit":"stay_hidden"},"ui":{"reduced_motion":"maybe"}}"#).unwrap();
         let mut s = LauncherSettings::load_or_default(&p).unwrap();
         assert_eq!(
-            s.behavior.on_launch, "embed",
+            s.behavior.on_launch, "minimize",
             "only the bad value is repaired"
         );
-        assert!(s.behavior.embeds_on_launch());
+        assert!(!s.behavior.embeds_on_launch());
         assert_eq!(s.behavior.on_exit, "stay_hidden");
         assert_eq!(s.ui.reduced_motion, "system");
         assert!(s.set_behavior(Some("hide"), None));
         assert!(s.behavior.hides_on_launch());
         assert!(s.set_behavior(Some("embed"), None));
-        assert!(s.behavior.embeds_on_launch());
+        assert_eq!(s.behavior.on_launch, "embed", "legacy value stays readable");
+        assert_eq!(s.behavior.effective_on_launch(), "minimize");
+        assert!(!s.behavior.embeds_on_launch());
+        assert!(s.behavior.minimizes_on_launch());
+        assert!(!s.behavior.hides_on_launch());
     }
 
     #[test]
@@ -1254,7 +1270,7 @@ mod tests {
                 "ui.theme" => assert_eq!(s.ui.theme, "system", "{bad}"),
                 "ui.reduced_motion" => assert_eq!(s.ui.reduced_motion, "system", "{bad}"),
                 "ui.transparency" => assert_eq!(s.ui.transparency, "system", "{bad}"),
-                "behavior.on_launch" => assert_eq!(s.behavior.on_launch, "embed", "{bad}"),
+                "behavior.on_launch" => assert_eq!(s.behavior.on_launch, "minimize", "{bad}"),
                 "behavior.on_exit" => assert_eq!(s.behavior.on_exit, "show", "{bad}"),
                 "minecraft.memory_mb" => {
                     let m = s.minecraft.memory_mb;

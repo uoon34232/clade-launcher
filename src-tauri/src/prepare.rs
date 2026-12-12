@@ -183,6 +183,8 @@ pub enum Stage {
     Loader,
     Verifying,
     Done,
+    Failed,
+    Cancelled,
 }
 
 /// What the UI sees. Counts are `None` unless the total is known; `overall` is a fraction of the

@@ -4,7 +4,9 @@
 import { LOADER_NAMES, type LoaderKind, type PrepareStage } from "@/lib/profiles/api";
 import { t, type MessageKey } from "@/lib/i18n";
 
-const STAGE_KEYS: Readonly<Record<PrepareStage, MessageKey>> = {
+type ActivePrepareStage = Exclude<PrepareStage, "failed" | "cancelled">;
+
+const STAGE_KEYS: Readonly<Record<ActivePrepareStage, MessageKey>> = {
   planning: "prepare.stage.planning",
   java: "prepare.stage.java",
   minecraft: "prepare.stage.minecraft",
@@ -17,7 +19,7 @@ const STAGE_KEYS: Readonly<Record<PrepareStage, MessageKey>> = {
 };
 
 /** Stages that say "Verifying ..." instead of "Downloading ..." during a full verification run. */
-const VERIFY_KEYS: Partial<Readonly<Record<PrepareStage, MessageKey>>> = {
+const VERIFY_KEYS: Partial<Readonly<Record<ActivePrepareStage, MessageKey>>> = {
   java: "prepare.stage.java.verify",
   minecraft: "prepare.stage.minecraft.verify",
   libraries: "prepare.stage.libraries.verify",
@@ -29,7 +31,8 @@ export function stageText(
   stage: PrepareStage | null,
   options: { verify: boolean; loader: LoaderKind | null },
 ): string {
-  const s = stage ?? "planning";
+  const s: ActivePrepareStage =
+    stage === null || stage === "failed" || stage === "cancelled" ? "planning" : stage;
   const key = (options.verify ? VERIFY_KEYS[s] : undefined) ?? STAGE_KEYS[s];
   return t(key, { loader: options.loader ? LOADER_NAMES[options.loader] : "" });
 }

@@ -630,3 +630,96 @@ fn restore_rejects_invalid_final_names() {
     assert_eq!(retained[0].folder, folder);
     assert!(store.list().unwrap().instances.is_empty());
 }
+
+#[test]
+fn restore_writes_updated_manifest_before_move_and_stays_retryable_after_move_failure() {
+    let (_d, root) = setup();
+    let store = InstanceStore::new(&root);
+
+    let original = store.create(vanilla("Survival"), 100).unwrap();
+    let world_file = store
+        .dirs(&original.id)
+        .saves_dir()
+        .join("Home")
+        .join("level.dat");
+    fs::create_dir_all(world_file.parent().unwrap()).unwrap();
+    fs::write(&world_file, b"my-precious-world").unwrap();
+
+    let retired_path = store.retire(&original.id).unwrap();
+    let folder = retired_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Occupy `survival` so restore must resolve a collision to `survival-2`.
+    let occupant = store.create(vanilla("Survival"), 200).unwrap();
+    assert_eq!(occupant.id.as_str(), "survival");
+
+    // 1. Fail the directory move right after the manifest was updated in `.removed/`.
+    let mut manifest_id_before_move = None;
+    let err = store.restore_with(&folder, "Survival", |src, _dst| {
+        let on_disk: Instance =
+            serde_json::from_slice(&fs::read(src.join(MANIFEST)).unwrap()).unwrap();
+        manifest_id_before_move = Some(on_disk.id.as_str().to_owned());
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "simulated move lock",
+        ))
+    });
+    assert!(matches!(err, Err(InstanceError::Io(_))));
+    assert_eq!(
+        manifest_id_before_move.as_deref(),
+        Some("survival-2"),
+        "manifest must already carry the destination id before the directory is moved"
+    );
+
+    // No corrupt active folder was left in `instances/`, and the profile stays restorable.
+    let listing = store.list().unwrap();
+    assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+    assert_eq!(listing.instances.len(), 1);
+    let retained = store.list_retained().unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].folder, folder);
+    assert_eq!(retained[0].instance.id.as_str(), "survival");
+
+    // 2. Even if a hard crash prevented rolling back the manifest inside `.removed/` (so the
+    //    manifest already holds the collided id `survival-2` and a new name while still in
+    //    `.removed/`), the profile stays listed in `.removed/` and a retry succeeds—even if
+    //    `survival-2` was also taken in the meantime.
+    let mut crashed_manifest: Instance =
+        serde_json::from_slice(&fs::read(retired_path.join(MANIFEST)).unwrap()).unwrap();
+    crashed_manifest.id = InstanceId::new("survival-2").unwrap();
+    crashed_manifest.name = "Survival".to_owned();
+    fs::write(
+        retired_path.join(MANIFEST),
+        serde_json::to_vec_pretty(&crashed_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let second_occupant = store.create(vanilla("Survival"), 300).unwrap();
+    assert_eq!(second_occupant.id.as_str(), "survival-2");
+
+    let retained_after_crash = store.list_retained().unwrap();
+    assert_eq!(retained_after_crash.len(), 1);
+    assert_eq!(retained_after_crash[0].folder, folder);
+
+    let restored = store.restore(&folder, "Survival").unwrap();
+    assert_eq!(restored.name, "Survival");
+    assert_ne!(restored.id.as_str(), "survival");
+    assert_ne!(restored.id.as_str(), "survival-2");
+    assert_eq!(
+        fs::read(
+            store
+                .dirs(&restored.id)
+                .saves_dir()
+                .join("Home")
+                .join("level.dat")
+        )
+        .unwrap(),
+        b"my-precious-world"
+    );
+    assert!(store.list().unwrap().problems.is_empty());
+    assert!(store.list_retained().unwrap().is_empty());
+}

@@ -41,6 +41,46 @@ interface Props {
   support?: SupportApi;
 }
 
+function SettingSwitch({
+  labelId,
+  label,
+  checked,
+  disabled,
+  saving = false,
+  onClick,
+}: {
+  labelId: string;
+  label: string;
+  checked: boolean;
+  disabled: boolean;
+  saving?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <span id={labelId} className="text-graphite text-[0.875rem]">
+        {label}
+      </span>
+      <button
+        type="button"
+        role="switch"
+        disabled={disabled}
+        aria-busy={saving || undefined}
+        aria-disabled={saving || undefined}
+        aria-checked={checked}
+        aria-labelledby={labelId}
+        onClick={onClick}
+        className={`dock-item focus-visible:ring-ring focus-visible:ring-offset-card relative h-7 w-12 shrink-0 cursor-default rounded-full border outline-hidden transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50 aria-disabled:opacity-50 ${checked ? "border-clay bg-clay" : "border-sand-border bg-sand"}`}
+      >
+        <span
+          aria-hidden
+          className={`ease-out-soft absolute top-[calc(0.25rem-1px)] left-[calc(0.25rem-1px)] size-5 rounded-full shadow-sm transition-transform duration-200 ${checked ? "translate-x-5 bg-[#fbf6ee]" : "bg-ink-muted"}`}
+        />
+      </button>
+    </div>
+  );
+}
+
 const VALUE_KEYS = new Set([
   "ArrowLeft",
   "ArrowRight",
@@ -103,7 +143,7 @@ function applyUpdateProgress(
 }
 
 /**
- * Minimalist launcher settings: one compact sheet with Language, Theme, Sounds, Memory, and quiet
+ * Minimalist launcher settings: one compact sheet with Language, Theme, Sounds, Memory, launch behavior, and quiet
  * actions for the Clade folder and manual update checks. Safe automatic defaults handle the rest.
  */
 export function SettingsDialog({ open, onOpenChange, support = supportApi }: Props) {
@@ -117,7 +157,9 @@ export function SettingsDialog({ open, onOpenChange, support = supportApi }: Pro
   const [cancellingUpdate, setCancellingUpdate] = useState(false);
   const [retiredCount, setRetiredCount] = useState(0);
   const [confirmAction, setConfirmAction] = useState<"retired" | "reset" | null>(null);
-  const [supportBusy, setSupportBusy] = useState<"diagnostics" | "retired" | "reset" | null>(null);
+  const [supportBusy, setSupportBusy] = useState<
+    "diagnostics" | "retired" | "reset" | "launch" | null
+  >(null);
   const [diagnosticsName, setDiagnosticsName] = useState<string | null>(null);
   const [wasOpen, setWasOpen] = useState(open);
 
@@ -320,6 +362,21 @@ export function SettingsDialog({ open, onOpenChange, support = supportApi }: Pro
   const reportSave = (seq: number, r: SaveResult) => {
     if (!openRef.current || saveSeqRef.current !== seq) return;
     setError(r.ok ? null : describeError("settings", r.error));
+  };
+
+  const minimizeOnLaunch = ui.onLaunch === "minimize";
+  const toggleMinimizeOnLaunch = () => {
+    if (anyBusy) return;
+    playSound("select");
+    const seq = ++supportSeqRef.current;
+    setError(null);
+    setSupportBusy("launch");
+    // The settings store stays authoritative: a failed save never flips the switch.
+    void saveBehavior({ onLaunch: minimizeOnLaunch ? "keep_open" : "minimize" }).then((result) => {
+      if (!openRef.current || supportSeqRef.current !== seq) return;
+      setSupportBusy(null);
+      setError(result.ok ? null : describeError("settings", result.error));
+    });
   };
 
   const { min, max, auto } = ui.memory;
@@ -647,7 +704,6 @@ export function SettingsDialog({ open, onOpenChange, support = supportApi }: Pro
   const idleUpdateLabel = ver
     ? t("settings.updateWithVersion", { version: ver })
     : t("settings.checkUpdates");
-  const gameWindowMode: "embed" | "keep_open" = ui.onLaunch === "embed" ? "embed" : "keep_open";
 
   return (
     <Modal
@@ -705,30 +761,16 @@ export function SettingsDialog({ open, onOpenChange, support = supportApi }: Pro
           />
         </div>
 
-        {/* Sounds */}
-        <div className="flex items-center justify-between gap-3">
-          <span id="sound-effects-label" className="text-graphite text-[0.875rem]">
-            {t("settings.soundShort")}
-          </span>
-          <button
-            type="button"
-            role="switch"
-            disabled={anyBusy}
-            aria-checked={soundState.enabled}
-            aria-labelledby="sound-effects-label"
-            onClick={() => {
-              sound.setSettings({ enabled: !soundState.enabled });
-              if (!soundState.enabled) playSound("select");
-            }}
-            className={`dock-item focus-visible:ring-ring focus-visible:ring-offset-card relative h-7 w-12 shrink-0 cursor-default rounded-full border outline-hidden transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50 ${soundState.enabled ? "border-clay bg-clay" : "border-sand-border bg-sand"}`}
-          >
-            <span
-              aria-hidden
-              className={`ease-out-soft absolute top-[calc(0.25rem-1px)] left-[calc(0.25rem-1px)] size-5 rounded-full shadow-sm transition-transform duration-200 ${soundState.enabled ? "translate-x-5 bg-[#fbf6ee]" : "bg-ink-muted"}`}
-            />
-          </button>
-        </div>
-
+        <SettingSwitch
+          labelId="sound-effects-label"
+          label={t("settings.soundShort")}
+          checked={soundState.enabled}
+          disabled={anyBusy}
+          onClick={() => {
+            sound.setSettings({ enabled: !soundState.enabled });
+            if (!soundState.enabled) playSound("select");
+          }}
+        />
         {/* Memory */}
         <div className="flex items-center justify-between gap-3 pt-0.5">
           <label htmlFor="memory-slider" className="text-graphite shrink-0 text-[0.875rem]">
@@ -782,29 +824,14 @@ export function SettingsDialog({ open, onOpenChange, support = supportApi }: Pro
           </div>
         </div>
 
-        {/* Game window */}
-        <div className="flex items-center justify-between gap-3">
-          <span id="game-window-label" className="text-graphite text-[0.875rem]">
-            {t("settings.gameWindow")}
-          </span>
-          <Segmented<"embed" | "keep_open">
-            compact
-            disabled={anyBusy}
-            label={t("settings.gameWindow")}
-            value={gameWindowMode}
-            onChange={(next) => {
-              if (next === gameWindowMode || anyBusy) return;
-              playSound("select");
-              const seq = ++saveSeqRef.current;
-              setError(null);
-              void saveBehavior({ onLaunch: next, onExit: "show" }).then((r) => reportSave(seq, r));
-            }}
-            options={[
-              { value: "embed", label: t("settings.gameWindow.embed") },
-              { value: "keep_open", label: t("settings.gameWindow.separate") },
-            ]}
-          />
-        </div>
+        <SettingSwitch
+          labelId="minimize-on-launch-label"
+          label={t("settings.minimizeOnLaunch")}
+          checked={minimizeOnLaunch}
+          disabled={anyBusy && supportBusy !== "launch"}
+          saving={supportBusy === "launch"}
+          onClick={toggleMinimizeOnLaunch}
+        />
       </div>
 
       {/* Active update status / progress (only visible when an update action is active) */}

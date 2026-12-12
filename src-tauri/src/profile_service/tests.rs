@@ -412,11 +412,15 @@ async fn a_bad_skin_never_reaches_the_network() {
     assert!(env.t.calls().is_empty());
 }
 
+const SKIN_HTTPS_URL: &str =
+    "https://textures.minecraft.net/texture/0123456789abcdef0123456789abcdef0123456789abcdef";
+
 #[tokio::test]
-async fn set_skin_variant_posts_json_with_validated_textures_url() {
+async fn set_skin_variant_fetches_validated_texture_without_token_and_uploads_multipart() {
     let env = Env::new();
     env.t
         .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKIN_HTTPS_URL, 200, png(64, 64));
     env.t.reply(SKINS, 200, profile_json(RAW_A, &slim(), ""));
     let p = env
         .service()
@@ -425,16 +429,60 @@ async fn set_skin_variant_posts_json_with_validated_textures_url() {
         .unwrap();
     assert_eq!(p.skin_variant, Some(SkinVariant::Slim));
     let calls = env.t.calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!((calls[0].0, calls[0].1.as_str()), (Method::Get, PROFILE));
-    assert_eq!((calls[1].0, calls[1].1.as_str()), (Method::Post, SKINS));
-    let ct = &calls[1].2.iter().find(|h| h.0 == "Content-Type").unwrap().1;
-    assert_eq!(ct, "application/json");
-    let body: Value = serde_json::from_str(&calls[1].3).unwrap();
-    assert_eq!(body["variant"], "slim");
     assert_eq!(
-        body["url"],
-        "https://textures.minecraft.net/texture/0123456789abcdef0123456789abcdef0123456789abcdef"
+        (calls[1].0, calls[1].1.as_str()),
+        (Method::Get, SKIN_HTTPS_URL)
+    );
+    assert!(
+        !calls[1]
+            .2
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") || v.contains(TOKEN)),
+        "never send bearer token to textures.minecraft.net"
+    );
+    assert_eq!((calls[2].0, calls[2].1.as_str()), (Method::Post, SKINS));
+    let ct = &calls[2].2.iter().find(|h| h.0 == "Content-Type").unwrap().1;
+    assert!(ct.starts_with("multipart/form-data; boundary=clade-"));
+    assert!(calls[2].3.contains("name=\"variant\"\r\n\r\nslim\r\n"));
+    assert!(calls[2].3.contains("filename=\"skin.png\""));
+
+    // When `SkinCache` already holds the validated PNG for `tex.id`, `set_skin_variant` reuses it
+    // directly without an extra CDN download.
+    let cache_dir = env._dir.path().join("skins-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let tex_id = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    std::fs::write(cache_dir.join(format!("{UUID_A}.png")), png(64, 64)).unwrap();
+    std::fs::write(cache_dir.join(format!("{UUID_A}.have")), tex_id).unwrap();
+    let accounts_cached = AccountsState::new(env._dir.path().join("accounts.json")).with_skins(
+        crate::skin::SkinCache::new(cache_dir),
+        Err("no live http in unit test".into()),
+    );
+    let t_cached = FakeTransport::new();
+    t_cached.reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    t_cached.reply(SKINS, 200, profile_json(RAW_A, &slim(), ""));
+    let svc_cached = MinecraftServices {
+        transport: &t_cached,
+        vault: &env.vault,
+        accounts: &accounts_cached,
+        now: NOW,
+    };
+    let p_cached = svc_cached
+        .set_skin_variant("a", SkinVariant::Slim)
+        .await
+        .unwrap();
+    assert_eq!(p_cached.skin_variant, Some(SkinVariant::Slim));
+    assert_eq!(
+        t_cached
+            .calls()
+            .into_iter()
+            .map(|c| (c.0, c.1))
+            .collect::<Vec<_>>(),
+        vec![
+            (Method::Get, PROFILE.to_owned()),
+            (Method::Post, SKINS.to_owned()),
+        ]
     );
 }
 
@@ -462,7 +510,7 @@ async fn set_skin_variant_is_noop_when_matching_or_when_no_trusted_custom_skin()
     assert_eq!(p.skin_variant, None);
     assert_eq!(env.calls(), vec![(Method::Get, PROFILE.to_owned())]);
 
-    // Untrusted texture host -> clean no-op, never echoed back to Mojang
+    // Untrusted texture host -> clean no-op, never fetched or echoed back to Mojang
     let env = Env::new();
     let untrusted = r#"{"id":"s1","state":"ACTIVE","url":"https://evil.example/texture/0123456789abcdef0123456789abcdef","variant":"CLASSIC"}"#;
     env.t
@@ -482,6 +530,7 @@ async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() 
     let env = Env::new();
     env.t
         .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKIN_HTTPS_URL, 200, png(64, 64));
     env.t.reply(SKINS, 204, "");
     env.t.reply(PROFILE, 200, profile_json(RAW_A, &slim(), ""));
     let p = env
@@ -494,6 +543,7 @@ async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() 
         env.calls(),
         vec![
             (Method::Get, PROFILE.to_owned()),
+            (Method::Get, SKIN_HTTPS_URL.to_owned()),
             (Method::Post, SKINS.to_owned()),
             (Method::Get, PROFILE.to_owned()),
         ]
@@ -503,6 +553,7 @@ async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() 
     let env = Env::new();
     env.t
         .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKIN_HTTPS_URL, 200, png(64, 64));
     env.t.reply(SKINS, 401, r#"{"error":"expired"}"#);
     script_refresh(&env.t, "FRESH-VARIANT-TOKEN", RAW_A);
     env.t.reply(SKINS, 200, profile_json(RAW_A, &slim(), ""));
@@ -528,6 +579,7 @@ async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() 
     let env = Env::new();
     env.t
         .reply(PROFILE, 200, profile_json(RAW_A, &classic(), ""));
+    env.t.reply(SKIN_HTTPS_URL, 200, png(64, 64));
     env.t.reply(SKINS, 429, r#"{"error":"TooManyRequests"}"#);
     let err = env
         .service()
@@ -540,6 +592,7 @@ async fn set_skin_variant_handles_bare_success_401_refresh_and_429_rate_limit() 
         env.calls(),
         vec![
             (Method::Get, PROFILE.to_owned()),
+            (Method::Get, SKIN_HTTPS_URL.to_owned()),
             (Method::Post, SKINS.to_owned()),
         ]
     );
@@ -1284,6 +1337,7 @@ async fn the_token_is_only_ever_sent_to_the_minecraft_services_host() {
 
     env.t
         .reply(PROFILE, 200, profile_json(RAW_A, &slim(), &capes));
+    env.t.reply(SKIN_HTTPS_URL, 200, png(64, 64));
     env.t
         .reply(SKINS, 200, profile_json(RAW_A, &classic(), &capes));
     env.service()

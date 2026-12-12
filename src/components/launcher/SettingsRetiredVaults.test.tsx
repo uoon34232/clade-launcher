@@ -63,7 +63,7 @@ afterEach(async () => {
 });
 
 describe("Minimalist SettingsDialog", () => {
-  it("renders Language, Theme, Sounds, Memory (+ Auto), Game window, Folder, Update check, More actions, Cat, and Done on one sheet", async () => {
+  it("renders Language, Theme, Sounds, Memory (+ Auto), Folder, Update check, More actions, Cat, and Done on one sheet", async () => {
     const support = makeSupport();
     render(<SettingsDialog open onOpenChange={vi.fn()} support={support} />);
     const dialog = screen.getByRole("dialog", { name: t("settings.title") });
@@ -79,13 +79,12 @@ describe("Minimalist SettingsDialog", () => {
     const autoBtn = within(dialog).getByRole("button", { name: t("settings.memory.autoShort") });
     expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
 
-    const windowGroup = within(dialog).getByRole("radiogroup", { name: t("settings.gameWindow") });
+    expect(within(dialog).queryByRole("radiogroup", { name: t("settings.gameWindow") })).toBeNull();
     expect(
-      within(windowGroup).getByRole("radio", { name: t("settings.gameWindow.embed") }),
-    ).toBeTruthy();
-    expect(
-      within(windowGroup).getByRole("radio", { name: t("settings.gameWindow.separate") }),
-    ).toBeTruthy();
+      within(dialog)
+        .getByRole("switch", { name: t("settings.minimizeOnLaunch") })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
 
     expect(within(dialog).getByRole("button", { name: t("settings.openFolder") })).toBeTruthy();
     expect(within(dialog).getByRole("button", { name: t("settings.checkUpdates") })).toBeTruthy();
@@ -97,10 +96,67 @@ describe("Minimalist SettingsDialog", () => {
     await waitFor(() => expect(support.retiredVaultsCount).toHaveBeenCalledTimes(1));
   });
 
-  it("saves Theme, Memory (+ Auto reset), and Game window changes, rolls back invalid memory, and reports Folder errors in EN and RU", async () => {
+  it("saves only the launch preference in English and Russian, preserving the exit policy", async () => {
+    await uiSettings.saveBehavior({ onLaunch: "keep_open", onExit: "stay_hidden" });
+    const save = vi.spyOn(uiSettings, "saveBehavior");
+    render(<SettingsDialog open onOpenChange={vi.fn()} support={makeSupport()} />);
+    const toggle = screen.getByRole("switch", { name: "Minimize Clade when Minecraft starts" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-busy")).toBeNull());
+    expect(save).toHaveBeenLastCalledWith({ onLaunch: "minimize" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(uiSettings.getUiSettings()).toMatchObject({
+      onLaunch: "minimize",
+      onExit: "stay_hidden",
+    });
+
+    act(() => setLocale("ru"));
+    const localized = screen.getByRole("switch", {
+      name: "Сворачивать Clade при запуске Minecraft",
+    });
+    expect(localized.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(localized);
+    await waitFor(() => expect(localized.getAttribute("aria-busy")).toBeNull());
+    expect(save).toHaveBeenLastCalledWith({ onLaunch: "keep_open" });
+    expect(localized.getAttribute("aria-checked")).toBe("false");
+    expect(uiSettings.getUiSettings()).toMatchObject({
+      onLaunch: "keep_open",
+      onExit: "stay_hidden",
+    });
+  });
+
+  it("preserves legacy hide until a successful change and ignores duplicate launch saves", async () => {
+    await uiSettings.saveBehavior({ onLaunch: "hide" });
+    let resolveSave!: (result: uiSettings.SaveResult) => void;
+    const pending = new Promise<uiSettings.SaveResult>((resolve) => {
+      resolveSave = resolve;
+    });
+    const save = vi.spyOn(uiSettings, "saveBehavior").mockReturnValueOnce(pending);
+    render(<SettingsDialog open onOpenChange={vi.fn()} support={makeSupport()} />);
+    const toggle = screen.getByRole("switch", { name: t("settings.minimizeOnLaunch") });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(toggle);
+    expect(save).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveSave({ ok: false, error: new Error("refused") });
+      await pending;
+    });
+    expect((await screen.findByRole("alert")).textContent).toBe(t("error.settings.unknown"));
+    expect(uiSettings.getUiSettings().onLaunch).toBe("hide");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.getAttribute("aria-busy")).toBeNull();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("saves Theme and Memory (+ Auto reset), rolls back invalid memory, and reports Folder errors in EN and RU", async () => {
     const themeSpy = vi.spyOn(uiSettings, "saveTheme");
     const memorySpy = vi.spyOn(uiSettings, "saveMemory");
-    const behaviorSpy = vi.spyOn(uiSettings, "saveBehavior");
     const openCladeFolder = vi
       .fn<SupportApi["openCladeFolder"]>()
       .mockRejectedValueOnce(new BackendError("explorer", "open_failed"))
@@ -126,16 +182,6 @@ describe("Minimalist SettingsDialog", () => {
     await waitFor(() => expect(memorySpy).toHaveBeenCalledWith(null));
     expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
 
-    // Game window segmented control
-    fireEvent.click(screen.getByRole("radio", { name: "Separate" }));
-    await waitFor(() =>
-      expect(behaviorSpy).toHaveBeenCalledWith({ onLaunch: "keep_open", onExit: "show" }),
-    );
-    fireEvent.click(screen.getByRole("radio", { name: "Inside Clade" }));
-    await waitFor(() =>
-      expect(behaviorSpy).toHaveBeenCalledWith({ onLaunch: "embed", onExit: "show" }),
-    );
-
     memorySpy.mockResolvedValueOnce({
       ok: false,
       error: new BackendError("unsafe", "invalid_memory", { params: { min: 1024, max: 12288 } }),
@@ -158,9 +204,7 @@ describe("Minimalist SettingsDialog", () => {
     expect(screen.getByRole("dialog", { name: "Настройки" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Авто" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Авто" }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByRole("radiogroup", { name: "Окно игры" })).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "Внутри Clade" })).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "Отдельно" })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: "Внутри Clade" })).toBeNull();
     expect(screen.getByRole("switch", { name: "Звуки" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Открыть папку Clade" }).textContent).toBe("Папка");
   });

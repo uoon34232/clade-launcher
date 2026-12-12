@@ -3,7 +3,16 @@
 // executable, a fake WebView2 folder, synthetic cargo metadata) and need no network, no account and no
 // real runtime.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -581,16 +590,73 @@ describe("building the package", () => {
     expect(() => buildPackage({ ...i, notices: undefined })).toThrow(/THIRD-PARTY-NOTICES/);
   });
 
-  it("starts from a clean staging folder and refuses a runtime folder that holds user data", () => {
+  it("starts from a clean staging folder, preserves an existing Clade-Launcher folder in out, and refuses a runtime folder that holds user data", () => {
     const i = inputs();
     const dir = stage({ ...i, out: i.out });
-    put("out/Clade-Launcher/stray.txt", "left over");
-    put("out/Clade-Launcher/data/settings.json", "{}");
+    const stray = put("out/Clade-Launcher/stray.txt", "left over");
+    const settings = put("out/Clade-Launcher/data/settings.json", '{"keep":true}');
+    const world = put("out/Clade-Launcher/instances/home/game/saves/w/level.dat", "world-bytes");
     const r = buildPackage(i);
     expect(r.files).not.toContain("stray.txt");
     expect(dir).toContain("Clade-Launcher");
+    expect(readFileSync(stray, "utf8")).toBe("left over");
+    expect(readFileSync(settings, "utf8")).toBe('{"keep":true}');
+    expect(readFileSync(world, "utf8")).toBe("world-bytes");
+    expect(readdirSync(i.out).filter((n) => n.startsWith(".staging-"))).toEqual([
+      dir.split(/[\\/]/).at(-2),
+    ]);
     put("in/wv2/vault.bin", "secret");
     expect(() => buildPackage(i)).toThrow(/forbidden file/);
+    // A failed rebuild keeps the previous valid ZIP and .sha256 intact.
+    expect(checkSha256File(r.zipPath)).toEqual({ ok: true, hex: r.sha256 });
+  });
+
+  it("rolls back to the previous ZIP and .sha256 if replacement fails between the two renames", () => {
+    const i = inputs();
+    const first = buildPackage(i);
+    const firstZipBytes = readFileSync(first.zipPath);
+    const firstShaText = readFileSync(`${first.zipPath}.sha256`, "utf8");
+
+    // Change an input so the second build would produce a different ZIP hash.
+    writeFileSync(i.exe, "MZ newer executable");
+    expect(() =>
+      buildPackage({
+        ...i,
+        _rename(from, to) {
+          if (to === `${first.zipPath}.sha256`) {
+            throw new Error("simulated failure on sha256 rename");
+          }
+          renameSync(from, to);
+        },
+      }),
+    ).toThrow(/simulated failure on sha256 rename/);
+
+    expect(readFileSync(first.zipPath).equals(firstZipBytes)).toBe(true);
+    expect(readFileSync(`${first.zipPath}.sha256`, "utf8")).toBe(firstShaText);
+    expect(checkSha256File(first.zipPath)).toEqual({ ok: true, hex: first.sha256 });
+    expect(readdirSync(i.out).filter((n) => n.endsWith(".tmp") || n.endsWith(".bak"))).toEqual([]);
+  });
+
+  it("leaves no orphan ZIP behind if the very first build fails between the two renames", () => {
+    const i = inputs();
+    const zipPath = join(i.out, "Clade-Launcher-Portable.zip");
+    const shaPath = `${zipPath}.sha256`;
+
+    expect(() =>
+      buildPackage({
+        ...i,
+        _rename(from, to) {
+          if (to === shaPath) {
+            throw new Error("simulated first-build sha256 failure");
+          }
+          renameSync(from, to);
+        },
+      }),
+    ).toThrow(/simulated first-build sha256 failure/);
+
+    expect(existsSync(zipPath)).toBe(false);
+    expect(existsSync(shaPath)).toBe(false);
+    expect(readdirSync(i.out).filter((n) => n.endsWith(".tmp") || n.endsWith(".bak"))).toEqual([]);
   });
 
   it("writes a development package only when asked, under a different name", () => {

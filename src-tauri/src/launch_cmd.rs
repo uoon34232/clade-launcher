@@ -19,7 +19,7 @@
 //! supervisor task (`game_session`) watches it, keeps the playtime session, writes the session
 //! log and reports how it ended. The task does not depend on the window: closing Clade while the
 //! game runs hides the window and keeps Clade alive, without a tray icon or service, until the
-//! game exits (see `lib.rs`).
+//! last game exits, then brings the window back (see `lib.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -113,7 +113,7 @@ struct Entry {
 
 struct StateInner {
     sessions: HashMap<String, Entry>,
-    exit_when_idle: bool,
+    hidden_by_close: bool,
     closing: bool,
 }
 
@@ -130,7 +130,7 @@ impl LaunchState {
             root,
             sessions: Mutex::new(StateInner {
                 sessions: HashMap::new(),
-                exit_when_idle: false,
+                hidden_by_close: false,
                 closing: false,
             }),
             locks: Arc::new(ProfileLocks::default()),
@@ -179,6 +179,17 @@ impl LaunchState {
         }
     }
 
+    /// A delayed window action must not outlive its process or undo a user's Close.
+    fn may_minimize(&self, id: &InstanceId, pid: u32) -> bool {
+        let inner = self.lock();
+        !inner.closing
+            && !inner.hidden_by_close
+            && inner
+                .sessions
+                .get(id.as_str())
+                .is_some_and(|entry| entry.pid == Some(pid))
+    }
+
     pub(crate) fn mark_playing(&self, id: &InstanceId) {
         if let Some(e) = self.lock().sessions.get_mut(id.as_str()) {
             e.phase = Phase::Playing;
@@ -191,30 +202,31 @@ impl LaunchState {
         self.locks.release(id.as_str());
     }
 
-    /// Atomically removes `id`, releases its profile lock, and returns `(exit_when_idle, another_running)`
+    /// Atomically removes `id`, releases its profile lock, and returns `(hidden_by_close, another_running)`
     /// under the same mutex as [`Self::close_requested`] so closing the window cannot race game exit.
     pub fn finish_session(&self, id: &InstanceId) -> (bool, bool) {
         let mut inner = self.lock();
         inner.sessions.remove(id.as_str());
         self.locks.release(id.as_str());
-        let closed = inner.exit_when_idle;
-        let another_running = inner
-            .sessions
-            .values()
-            .any(|e| e.pid.is_some() || (closed && e.phase == Phase::Launching));
+        let closed = inner.hidden_by_close;
+        // A pending launch will also finish here, even if it fails before spawning Java.
+        let another_running = !inner.sessions.is_empty();
+        if !another_running {
+            inner.hidden_by_close = false;
+        }
         (closed, another_running)
     }
 
     /// Called when the window is asked to close: under one lock, if any game process is alive, sets
-    /// `exit_when_idle = true` and returns `true` (hide instead of quitting); otherwise latches
+    /// `hidden_by_close = true` and returns `true` (hide instead of quitting); otherwise latches
     /// `closing = true` and returns `false` so pre-spawn launches cannot spawn after close starts.
     pub fn close_requested(&self) -> bool {
         let mut inner = self.lock();
         if inner.sessions.values().any(|e| e.pid.is_some()) {
-            inner.exit_when_idle = true;
+            inner.hidden_by_close = true;
             true
         } else {
-            inner.exit_when_idle = false;
+            inner.hidden_by_close = false;
             inner.closing = true;
             false
         }
@@ -249,12 +261,12 @@ impl LaunchState {
             .any(|e| e.phase == Phase::Launching)
     }
 
-    pub fn set_exit_when_idle(&self, on: bool) {
-        self.lock().exit_when_idle = on;
+    pub fn set_hidden_by_close(&self, on: bool) {
+        self.lock().hidden_by_close = on;
     }
 
-    pub fn exit_when_idle(&self) -> bool {
-        self.lock().exit_when_idle
+    pub fn hidden_by_close(&self) -> bool {
+        self.lock().hidden_by_close
     }
 
     fn snapshot(&self) -> Vec<(String, &'static str)> {
@@ -569,14 +581,7 @@ pub async fn launch_profile(
         tracing::info!(code = e.code, "launch did not start");
         let (closed, another_running) = state.finish_session(&iid);
         emit(&app, &iid, "stopped", None);
-        if closed {
-            if !another_running {
-                app.exit(0);
-            }
-        } else if !state.is_closing() {
-            // A launch that could not start is always shown, even if the window was hidden.
-            reveal(&app);
-        }
+        apply_window_plan(&app, ExitKind::FailedToStart, closed, another_running);
     }
     result
 }
@@ -679,10 +684,28 @@ async fn start(
         }
     });
 
-    // Attach the game window inside Clade's frame when "Inside Clade" is enabled, or hide
-    // Clade completely when "Hide Clade" is selected.
+    // Apply launch preferences only to a successful spawn, never to a refusal or reattachment.
     if wants_embed {
         crate::game_embed::start_session(app.clone(), id.as_str().to_owned(), pid);
+    } else if behavior.minimizes_on_launch() {
+        // Check and minimize together on the UI thread, ordered with CloseRequested. Unlike
+        // hide(), native minimize keeps the taskbar button and the ordinary focus lifecycle.
+        let (handle, id) = (app.clone(), id.clone());
+        if let Err(e) = app.run_on_main_thread(move || {
+            let Some(w) = handle.get_webview_window("main") else {
+                return;
+            };
+            if !handle.state::<LaunchState>().may_minimize(&id, pid)
+                || !w.is_visible().unwrap_or(false)
+            {
+                return;
+            }
+            if let Err(e) = w.minimize() {
+                tracing::warn!(error = %e, "could not minimize Clade after launch");
+            }
+        }) {
+            tracing::warn!(error = %e, "could not schedule Clade minimization");
+        }
     } else if behavior.hides_on_launch() {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
@@ -1045,32 +1068,30 @@ pub enum WindowPlan {
     Quit,
 }
 
-/// The rules for the window after a game ended:
-/// - another game is still running: nothing changes yet;
-/// - Clade's window was closed during the game: the delayed quit finishes (unchanged behaviour);
-/// - the game failed to start or crashed: the window **always** comes back, so the explanation can be
-///   seen. "Stay hidden" never hides a failure;
-/// - a normal exit follows "When Minecraft closes": a window already on screen is left alone, a
-///   hidden one is shown again, or, with "Stay hidden", Clade quietly ends with the game (it has no
-///   tray and no background service; starting it again brings it up).
+/// Wait for the last session. Close during play is a temporary hide, not a delayed quit.
+/// On a clean exit leave a restored window alone. A saved "Stay hidden" preference keeps
+/// a minimized window on the taskbar and only quits a launcher hidden automatically.
 pub fn window_plan(
     kind: ExitKind,
     closed_during_game: bool,
     another_game_running: bool,
     window_visible: bool,
+    window_minimized: bool,
     stay_hidden: bool,
 ) -> WindowPlan {
     if another_game_running {
         return WindowPlan::Leave;
     }
-    if closed_during_game {
-        return WindowPlan::Quit;
-    }
-    if kind != ExitKind::Normal {
+    if kind != ExitKind::Normal || closed_during_game {
         return WindowPlan::Reveal;
     }
     if window_visible {
-        return WindowPlan::Leave;
+        // Windows reports a minimized window as visible too.
+        return if window_minimized && !stay_hidden {
+            WindowPlan::Reveal
+        } else {
+            WindowPlan::Leave
+        };
     }
     if stay_hidden {
         WindowPlan::Quit
@@ -1079,38 +1100,51 @@ pub fn window_plan(
     }
 }
 
-fn reveal(app: &AppHandle) {
-    crate::webview::resume_window(app);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-    crate::glass::resume(app);
-}
-
 fn apply_window_plan(app: &AppHandle, kind: ExitKind, closed: bool, another_running: bool) {
-    let visible = app
-        .get_webview_window("main")
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
-    let stay_hidden = app
-        .state::<SettingsState>()
-        .behavior()
-        .stays_hidden_on_exit();
-    let still_launching = !closed && !another_running && app.state::<LaunchState>().any_starting();
-    match window_plan(kind, closed, another_running, visible, stay_hidden) {
-        WindowPlan::Leave => {
-            if !visible && another_running {
-                crate::webview::suspend_hidden_window(app);
-            }
+    // Order visibility checks and restoration with the UI thread's CloseRequested handler:
+    // a late hide must not undo the reveal, nor a late reveal undo a real close or new launch.
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        let launch = handle.state::<LaunchState>();
+        if launch.is_closing() {
+            return;
         }
-        WindowPlan::Reveal => reveal(app),
-        WindowPlan::Quit if still_launching => {
-            if !visible {
-                crate::webview::suspend_hidden_window(app);
+        let Some(w) = handle.get_webview_window("main") else {
+            return;
+        };
+        let another_running = another_running || launch.is_busy();
+        let visible = w.is_visible().unwrap_or(true);
+        let minimized = w.is_minimized().unwrap_or(true);
+        let stay_hidden = handle
+            .state::<SettingsState>()
+            .behavior()
+            .stays_hidden_on_exit();
+        match window_plan(
+            kind,
+            closed,
+            another_running,
+            visible,
+            minimized,
+            stay_hidden,
+        ) {
+            WindowPlan::Leave => {
+                if !visible && another_running {
+                    crate::webview::suspend_hidden_window(&handle);
+                } else if visible {
+                    crate::glass::reapply(&handle);
+                }
             }
+            WindowPlan::Reveal => {
+                crate::webview::resume_window(&handle);
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+                crate::glass::reapply(&handle);
+            }
+            WindowPlan::Quit => handle.exit(0),
         }
-        WindowPlan::Quit => app.exit(0),
+    }) {
+        tracing::warn!(error = %e, "could not schedule Clade window update after game exit");
     }
 }
 
@@ -1301,7 +1335,7 @@ mod regression_tests {
     }
 
     #[test]
-    fn finish_session_keeps_exit_when_idle_alive_while_second_profile_is_launching() {
+    fn finish_session_defers_restore_while_second_profile_is_launching() {
         let d = tempfile::tempdir().unwrap();
         let state = LaunchState::new(PortableRoot::at(d.path()));
         let launching = InstanceId::new("launching-a").unwrap();
@@ -1311,18 +1345,19 @@ mod regression_tests {
         assert!(state.claim(&running));
         state.set_pid(&running, 2002);
 
-        // User requests close while `running-b` is live: hide and defer quit.
+        // User requests close while `running-b` is live: hide until the last session ends.
         assert!(state.close_requested());
-        assert!(state.exit_when_idle());
+        assert!(state.hidden_by_close());
         assert!(!state.is_closing());
 
-        // `running-b` exits while `launching-a` is still in Phase::Launching: must NOT quit yet.
+        // `running-b` exits while `launching-a` is still in Phase::Launching: must NOT reveal yet.
         assert_eq!(state.finish_session(&running), (true, true));
         assert!(state.any_starting());
 
         // Once `launching-a` finishes or fails, no live or launching sessions remain.
         assert_eq!(state.finish_session(&launching), (true, false));
         assert!(!state.any_starting());
+        assert!(!state.hidden_by_close());
     }
 
     #[test]
