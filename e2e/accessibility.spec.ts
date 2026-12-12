@@ -510,18 +510,10 @@ test.describe("remaining modal keyboard flows", () => {
 
     const cancelBtn = dialog.getByRole("button", { name: text("common.cancel") });
     const saveBtn = dialog.getByRole("button", { name: text("profileModal.save") });
+    await expect(verifyBtn).toBeDisabled();
     await expectTabOrder(
       page,
-      [
-        nameInput,
-        snapshotsBtn,
-        versionCombo,
-        openFolderBtn,
-        verifyBtn,
-        removeBtn,
-        cancelBtn,
-        saveBtn,
-      ],
+      [nameInput, snapshotsBtn, versionCombo, openFolderBtn, removeBtn, cancelBtn, saveBtn],
       2,
     );
 
