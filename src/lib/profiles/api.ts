@@ -234,7 +234,9 @@ export type PrepareStage =
   | "natives"
   | "loader"
   | "verifying"
-  | "done";
+  | "done"
+  | "failed"
+  | "cancelled";
 const PREPARE_STAGES: readonly string[] = [
   "planning",
   "java",
@@ -245,7 +247,12 @@ const PREPARE_STAGES: readonly string[] = [
   "loader",
   "verifying",
   "done",
+  "failed",
+  "cancelled",
 ];
+
+export const isTerminalPrepareStage = (stage: PrepareStage): boolean =>
+  stage === "done" || stage === "failed" || stage === "cancelled";
 
 /** Where preparing a profile stands. A count or fraction is `null` unless the backend knows the total. */
 export interface PrepareProgress {

@@ -605,4 +605,33 @@ describe("preparing in Russian", () => {
     expect(dialog.textContent).toContain("1 из 2 файлов");
     expect(api.prepare).toHaveBeenCalledTimes(1); // nothing restarted
   });
+
+  it("releases a reloaded preparing lock when the backend emits failed or cancelled", async () => {
+    setLocale("en");
+    for (const terminalStage of ["failed", "cancelled"] as const) {
+      cleanup();
+      let status: "preparing" | "failed" | "idle" = "preparing";
+      const base = makeApi(snap(pending));
+      const api = {
+        ...base,
+        prepareStatus: vi.fn(() => Promise.resolve({ state: status, error: null })),
+      };
+      render(<LauncherHome api={api} accountsClient={readyAccountsClient()} />);
+      const setupBtn = await screen.findByRole("button", { name: "Set up" });
+      await waitFor(() => expect(api.prepareStatus).toHaveBeenCalledWith("survival"));
+      await flush();
+
+      // While backend reports preparing after reload, clicking Set up stays blocked.
+      fireEvent.click(setupBtn);
+      expect(api.prepare).not.toHaveBeenCalled();
+
+      // Terminal failed/cancelled progress releases the lock so Set up works again.
+      status = terminalStage === "failed" ? "failed" : "idle";
+      api.emit({ stage: terminalStage, label: terminalStage });
+      await flush();
+
+      fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+      await waitFor(() => expect(api.prepare).toHaveBeenCalledTimes(1));
+    }
+  });
 });

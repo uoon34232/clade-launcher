@@ -23,13 +23,23 @@ use crate::loader_install::SystemEnv;
 use crate::loader_prepare::ProcessRunner;
 use crate::net::HttpFetcher;
 use crate::portable::{fsutil, PortableRoot};
-use crate::prepare::{prepare_instance, Ctx, PrepareError, PrepareProgress, Tracker};
+use crate::prepare::{prepare_instance, Ctx, PrepareError, PrepareProgress, Stage, Tracker};
 use crate::profile_lock::{Activity, ProfileLocks};
 use crate::profiles::{now_unix, snapshot, ProfilesDto};
 use crate::ui_settings::SettingsState;
 
 pub const PROGRESS_EVENT: &str = "prepare-progress";
 const TICK: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct RunSlot {
+    active: Option<(InstanceId, Arc<Cancel>)>,
+    /// Number of `prepare_profile` calls currently inside the pre-`begin` account check.
+    pre_begin: usize,
+    /// Set by `cancel_prepare` when cancellation arrives while `pre_begin > 0` and `active` is
+    /// not yet registered. Cleared once consumed by `begin()` or once `pre_begin` returns to `0`.
+    pending_cancel: bool,
+}
 
 /// Everything the prepare commands need. Four clients: documents and large files, each for the
 /// global allow-list and for the loader hosts only.
@@ -39,9 +49,21 @@ pub struct PrepareState {
     pub loader_meta: Result<HttpFetcher, String>,
     pub downloads: Result<HttpFetcher, String>,
     pub loader_downloads: Result<HttpFetcher, String>,
-    running: Mutex<Option<(InstanceId, Arc<Cancel>)>>,
+    running: Mutex<RunSlot>,
     failed: Mutex<HashMap<String, PrepareFailure>>,
     locks: Arc<ProfileLocks>,
+}
+
+struct PreBeginGuard<'a>(&'a PrepareState);
+
+impl Drop for PreBeginGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = lock(&self.0.running);
+        slot.pre_begin = slot.pre_begin.saturating_sub(1);
+        if slot.pre_begin == 0 {
+            slot.pending_cancel = false;
+        }
+    }
 }
 
 impl PrepareState {
@@ -58,7 +80,7 @@ impl PrepareState {
             loader_meta,
             downloads,
             loader_downloads,
-            running: Mutex::new(None),
+            running: Mutex::new(RunSlot::default()),
             failed: Mutex::new(HashMap::new()),
             locks: Arc::new(ProfileLocks::default()),
         }
@@ -71,25 +93,51 @@ impl PrepareState {
         self
     }
 
+    /// Marks that a `prepare_profile` call has entered its pre-`begin` account check so an early
+    /// `cancel_prepare` arriving before `begin()` is captured instead of dropped.
+    fn enter_pre_begin(&self) -> PreBeginGuard<'_> {
+        let mut slot = lock(&self.running);
+        slot.pre_begin += 1;
+        if slot.pre_begin == 1 {
+            slot.pending_cancel = false;
+        }
+        PreBeginGuard(self)
+    }
+
+    /// Cancels the active preparation, or records a pending cancellation if a preparation is still
+    /// in its pre-`begin` gate before registering `active`.
+    pub(crate) fn cancel(&self) {
+        let mut slot = lock(&self.running);
+        if let Some((_, cancel)) = slot.active.as_ref() {
+            cancel.cancel();
+        } else if slot.pre_begin > 0 {
+            slot.pending_cancel = true;
+        }
+    }
+
     /// Starts a preparation of `id`, or says why not. One preparation at a time overall, and never
     /// for a profile whose game is starting or running. The checks and the claims happen under one
     /// lock, so two commands cannot both get through.
     pub(crate) fn begin(&self, id: &InstanceId, cancel: &Arc<Cancel>) -> Result<(), PrepareError> {
-        let mut running = lock(&self.running);
-        if running.is_some() {
+        let mut slot = lock(&self.running);
+        if slot.active.is_some() {
             return Err(PrepareError::Busy);
+        }
+        if slot.pending_cancel {
+            slot.pending_cancel = false;
+            return Err(PrepareError::Cancelled);
         }
         match self.locks.claim(id.as_str(), Activity::Preparing) {
             Ok(()) => {}
             Err(Activity::Launching) => return Err(PrepareError::GameRunning),
             Err(Activity::Preparing) => return Err(PrepareError::Busy),
         }
-        *running = Some((id.clone(), cancel.clone()));
+        slot.active = Some((id.clone(), cancel.clone()));
         Ok(())
     }
 
     pub fn is_busy(&self) -> bool {
-        lock(&self.running).is_some()
+        lock(&self.running).active.is_some()
     }
 }
 
@@ -171,6 +219,7 @@ pub struct PrepareStatusDto {
 impl PrepareState {
     pub fn status(&self, id: &str) -> PrepareStatusDto {
         if lock(&self.running)
+            .active
             .as_ref()
             .is_some_and(|(r, _)| r.as_str() == id)
         {
@@ -195,8 +244,26 @@ impl PrepareState {
 struct Running<'a>(&'a PrepareState, String);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        *lock(&self.0.running) = None;
+        lock(&self.0.running).active = None;
         self.0.locks.release(&self.1);
+    }
+}
+
+fn terminal_progress(id: &str, err: &PrepareError) -> PrepareProgress {
+    let (stage, label) = if matches!(err, PrepareError::Cancelled) {
+        (Stage::Cancelled, "Cancelled")
+    } else {
+        (Stage::Failed, "Failed")
+    };
+    PrepareProgress {
+        instance_id: id.to_owned(),
+        stage,
+        label: label.to_owned(),
+        items_done: None,
+        items_total: None,
+        bytes_done: None,
+        bytes_total: None,
+        overall: None,
     }
 }
 
@@ -226,6 +293,7 @@ pub async fn prepare_profile(
 ) -> Result<ProfilesDto, PrepareFailure> {
     let instance =
         InstanceId::new(&id).map_err(|_| PrepareFailure::from(&PrepareError::NotFound))?;
+    let pre_begin = state.enter_pre_begin();
     // Not a failed preparation: nothing is claimed, nothing is fetched, no failure is remembered.
     {
         let gate_app = app.clone();
@@ -239,9 +307,11 @@ pub async fn prepare_profile(
     }
     let cancel = Cancel::new();
     if let Err(refused) = state.begin(&instance, &cancel) {
+        drop(pre_begin);
         return Err((&refused).into());
     }
-    let _guard = Running(&state, id.clone());
+    drop(pre_begin);
+    let guard = Running(&state, id.clone());
     lock(&state.failed).remove(&id);
 
     let outcome = run(
@@ -255,6 +325,7 @@ pub async fn prepare_profile(
     .await;
     match outcome {
         Ok(()) => {
+            drop(guard);
             let root = state.root.clone();
             let selected = settings.last_instance();
             tokio::task::spawn_blocking(move || snapshot(&root, selected))
@@ -266,8 +337,12 @@ pub async fn prepare_profile(
             let failure = PrepareFailure::from(&e);
             tracing::info!(code = e.code(), "profile preparation did not complete");
             if !matches!(e, PrepareError::Cancelled) {
-                lock(&state.failed).insert(id, failure.clone());
+                lock(&state.failed).insert(id.clone(), failure.clone());
             }
+            drop(guard);
+            // Announce terminal failure/cancellation after releasing `running` so a reloaded UI
+            // listening to `prepare-progress` unlocks immediately instead of waiting for `done`.
+            let _ = app.emit(PROGRESS_EVENT, terminal_progress(&id, &e));
             Err(failure)
         }
     }
@@ -397,9 +472,7 @@ pub async fn remove_profile(app: AppHandle, id: String) -> Result<ProfilesDto, C
 
 #[tauri::command]
 pub fn cancel_prepare(state: State<'_, PrepareState>) {
-    if let Some((_, cancel)) = lock(&state.running).as_ref() {
-        cancel.cancel();
-    }
+    state.cancel();
 }
 
 #[tauri::command]
@@ -518,14 +591,57 @@ mod tests {
 
         // ending each operation frees its profile again
         launch.release(&a);
-        *lock(&prep.running) = None;
+        lock(&prep.running).active = None;
         prep.locks.release("b");
         assert!(prep.begin(&a, &cancel).is_ok());
         assert_eq!(launch.claim_checked(&a), Err(Activity::Preparing));
-        *lock(&prep.running) = None;
+        lock(&prep.running).active = None;
         prep.locks.release("a");
         assert!(launch.claim(&a));
         assert!(launch.claim(&b), "b is free again too");
+    }
+
+    #[test]
+    fn early_cancel_before_begin_cancels_without_claiming_or_poisoning_future_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let s = state(PortableRoot::at(d.path()));
+        let id = InstanceId::new("a").unwrap();
+
+        // A stray cancel while idle must never poison a later preparation.
+        s.cancel();
+        let c0 = Cancel::new();
+        assert!(s.begin(&id, &c0).is_ok());
+        lock(&s.running).active = None;
+        s.locks.release(id.as_str());
+
+        // Cancel arriving during the pre-begin account gate aborts `begin` cleanly.
+        let pre = s.enter_pre_begin();
+        s.cancel();
+        let c1 = Cancel::new();
+        assert!(matches!(s.begin(&id, &c1), Err(PrepareError::Cancelled)));
+        drop(pre);
+        assert!(!s.is_busy());
+        assert_eq!(s.status("a").state, "idle");
+
+        // If the pre-begin gate fails after a cancel, dropping the guard clears pending_cancel.
+        let pre_fail = s.enter_pre_begin();
+        s.cancel();
+        drop(pre_fail);
+        let c2 = Cancel::new();
+        assert!(s.begin(&id, &c2).is_ok());
+        s.cancel();
+        assert!(c2.is_cancelled());
+    }
+
+    #[test]
+    fn terminal_progress_maps_cancelled_and_failed_distinctly() {
+        let cancelled = terminal_progress("survival", &PrepareError::Cancelled);
+        assert_eq!(cancelled.instance_id, "survival");
+        assert_eq!(cancelled.stage, Stage::Cancelled);
+
+        let failed = terminal_progress("survival", &PrepareError::Offline("offline".into()));
+        assert_eq!(failed.instance_id, "survival");
+        assert_eq!(failed.stage, Stage::Failed);
     }
 
     #[test]
@@ -533,10 +649,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = state(PortableRoot::at(d.path()));
         assert_eq!(s.status("a").state, "idle");
-        *lock(&s.running) = Some((InstanceId::new("a").unwrap(), Cancel::new()));
+        lock(&s.running).active = Some((InstanceId::new("a").unwrap(), Cancel::new()));
         assert_eq!(s.status("a").state, "preparing");
         assert_eq!(s.status("b").state, "idle", "other profiles are unaffected");
-        *lock(&s.running) = None;
+        lock(&s.running).active = None;
         lock(&s.failed).insert("a".into(), (&PrepareError::Offline("x".into())).into());
         let st = s.status("a");
         assert_eq!(

@@ -224,6 +224,7 @@ function Run({
       try {
         unlisten = await api.onPrepareProgress((p) => {
           if (!active || !mountedRef.current || p.instanceId !== profile.id) return;
+          if (p.stage === "failed" || p.stage === "cancelled") return;
           const stageChanged = lastRenderedRef.current?.stage !== p.stage;
           if (!scheduledRef.current || stageChanged) {
             pendingRef.current = null;
