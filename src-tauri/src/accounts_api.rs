@@ -120,6 +120,27 @@ impl AccountsState {
         dto
     }
 
+    /// Returns the account's cached skin PNG bytes when `cache/skins/<uuid>.have` matches `texture_id`.
+    pub fn cached_skin_bytes(&self, uuid: &str, texture_id: &str) -> Option<Vec<u8>> {
+        let (cache, _) = self.skins.as_ref()?;
+        cache.cached_bytes(uuid, texture_id)
+    }
+
+    /// Fetches a validated `textures.minecraft.net` skin PNG via the redirect-capable skin `HttpFetcher`
+    /// when configured (`None` when skin fetching is unconfigured, e.g. unit tests using `FakeTransport`).
+    pub async fn fetch_skin_texture(
+        &self,
+        tex: &crate::skin::Texture,
+        max_bytes: usize,
+    ) -> Option<Result<Vec<u8>, crate::net::FetchError>> {
+        use crate::net::Fetcher;
+        let (_, http_res) = self.skins.as_ref()?;
+        match http_res {
+            Ok(http) => Some(http.get(&tex.url, max_bytes).await),
+            Err(_) => None,
+        }
+    }
+
     fn lock_backoff(&self) -> MutexGuard<'_, HashMap<String, SkinBackoff>> {
         self.skin_backoff.lock().unwrap_or_else(|e| e.into_inner())
     }

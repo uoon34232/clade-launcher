@@ -15,8 +15,9 @@
 //! Endpoints (https only, the fixed host [`SERVICE_HOST`], bearer token; as documented by the
 //! community-maintained Minecraft Wiki and used by the official launcher, since Mojang publishes no
 //! formal specification, so everything that depends on it stays in this module):
-//! `GET /minecraft/profile`, `POST /minecraft/profile/skins` (multipart `variant` + `file` or JSON
-//! `{"variant","url"}`), `PUT /minecraft/profile/capes/active` (`{"capeId"}`),
+//! `GET /minecraft/profile`, `POST /minecraft/profile/skins` (multipart `variant` + `file` PNG,
+//! used both when uploading a new skin and when toggling `Classic` / `Slim` on the active
+//! `textures.minecraft.net` skin), `PUT /minecraft/profile/capes/active` (`{"capeId"}`),
 //! `DELETE /minecraft/profile/capes/active`. The client never follows a redirect,
 //! so the token cannot be forwarded to another host, and a change is sent exactly once: it is never
 //! retried (the skin endpoint is rate limited).
@@ -633,11 +634,44 @@ impl<T: Transport> ProfileService for MinecraftServices<'_, T> {
         if current.skin_variant == Some(variant) {
             return Ok(current);
         }
-        let body = serde_json::to_vec(&serde_json::json!({
-            "variant": variant.form_value(),
-            "url": tex.url.as_str(),
-        }))
-        .map_err(|_| ProfileServiceError::BadResponse("skin variant payload"))?;
+        // Mojang's `POST /minecraft/profile/skins` rejects `textures.minecraft.net` URLs in JSON
+        // payloads with `403 Forbidden`; re-uploading the validated PNG bytes via `multipart/form-data`
+        // (`variant` + `file`) switches the model cleanly without sending credentials to the CDN.
+        let skin = if let Some(valid) = self
+            .accounts
+            .cached_skin_bytes(&current.uuid, &tex.id)
+            .and_then(|b| SkinPng::validate(b).ok())
+        {
+            valid
+        } else if let Some(fetched) = self
+            .accounts
+            .fetch_skin_texture(&tex, MAX_SKIN_FILE_BYTES)
+            .await
+        {
+            let bytes = fetched.map_err(|e| fetch_error(&e))?;
+            SkinPng::validate(bytes)?
+        } else {
+            let mut r = self
+                .transport
+                .send(HttpRequest {
+                    method: Method::Get,
+                    url: tex.url.clone(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    max_response_bytes: MAX_SKIN_FILE_BYTES,
+                })
+                .await
+                .map_err(|e| fetch_error(&e))?;
+            if r.status != 200 {
+                return Err(match r.status {
+                    429 => ProfileServiceError::RateLimited,
+                    500..=599 => ProfileServiceError::ServiceUnavailable,
+                    _ => ProfileServiceError::BadResponse("skin texture unavailable"),
+                });
+            }
+            SkinPng::validate(std::mem::take(&mut r.body))?
+        };
+        let (body, content_type) = skin_form(variant, &skin)?;
         self.change(
             &meta,
             &mut token,
@@ -646,7 +680,7 @@ impl<T: Transport> ProfileService for MinecraftServices<'_, T> {
                 op: Op::Skin,
                 method: Method::Post,
                 path: SKINS_PATH,
-                content_type: Some("application/json".to_owned()),
+                content_type: Some(content_type),
                 body,
             },
         )
