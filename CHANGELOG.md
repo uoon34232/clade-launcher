@@ -8,14 +8,26 @@ Clade follows semantic versioning. Stable `1.x` releases preserve portable folde
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-12
+
+Clade continues to ship as an unsigned portable ZIP for Windows x64. Keep your existing portable data when updating. Do not disable or bypass Windows security features to run Clade.
+
 ### Added
 
-- **Minimize Clade when Minecraft starts** in Settings. The switch is on by default and can be turned off in Settings.
+- **Minimize Clade when Minecraft starts** in Settings. It is on by default and can be turned off.
 
 ### Changed
 
-- Temporarily hid **Inside Clade** while resolving Windows drag issues. New and existing embedded-mode configurations launch Minecraft in a separate window without changing profiles or game data.
-- By default, Clade now returns when the last Minecraft session ends, even if you minimized the launcher or clicked **×** during play.
+- Temporarily hid **Inside Clade** while resolving Windows drag issues. Existing embedded-mode settings open Minecraft in a separate window without changing profiles or game data.
+- Clade returns after the last Minecraft session exits, including when you minimized it or clicked **×** during play.
+
+### Fixed
+
+- Switching **Classic** and **Slim** uploads the skin correctly again. Retrying a failed appearance change repeats that change.
+- A background refresh no longer overwrites a newly selected account.
+- Preparation can be cancelled earlier. Errors and cancellations no longer leave the launcher stuck after reloading the interface.
+- **Verify files** is disabled while a profile has unsaved edits. Retrying an interrupted profile restore keeps the profile recoverable.
+- Unsupported Fabric and Quilt versions no longer appear as network errors. The dark window backdrop is restored after play.
 
 ## [1.0.0] - 2026-12-07
 
