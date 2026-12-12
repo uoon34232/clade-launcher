@@ -1086,7 +1086,10 @@ fn reveal(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
-    crate::glass::resume(app);
+    let reapply_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::glass::reapply(&reapply_app);
+    });
 }
 
 fn apply_window_plan(app: &AppHandle, kind: ExitKind, closed: bool, another_running: bool) {
@@ -1102,6 +1105,11 @@ fn apply_window_plan(app: &AppHandle, kind: ExitKind, closed: bool, another_runn
         WindowPlan::Leave => {
             if !visible && another_running {
                 crate::webview::suspend_hidden_window(app);
+            } else if visible {
+                let reapply_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    crate::glass::reapply(&reapply_app);
+                });
             }
         }
         WindowPlan::Reveal => reveal(app),

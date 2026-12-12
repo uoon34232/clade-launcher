@@ -450,6 +450,13 @@ impl GlassState {
         inner.seq = inner.seq.wrapping_add(1);
         inner.suspended = false;
     }
+
+    fn invalidate_applied(&self) {
+        let _gate = self.gate.lock();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.seq = inner.seq.wrapping_add(1);
+        inner.applied = AppliedBackdrop::Unknown;
+    }
 }
 
 impl Default for GlassState {
@@ -565,7 +572,7 @@ pub fn is_dark(app: &AppHandle) -> bool {
     wanted_dark(&settings.theme(), glass.system_dark())
 }
 
-fn refresh_locked(app: &AppHandle, state: &GlassState, hwnd: Option<isize>) {
+fn refresh_locked(app: &AppHandle, state: &GlassState, hwnd: Option<isize>, force_reset: bool) {
     let settings = app.state::<crate::ui_settings::SettingsState>();
     let mode = settings.transparency();
     let effective_mode = if crate::system::supports_system_backdrop() {
@@ -584,7 +591,11 @@ fn refresh_locked(app: &AppHandle, state: &GlassState, hwnd: Option<isize>) {
         dark,
         crate::system::high_contrast(),
         window_hidden,
-        &WindowBackdrop { app, hwnd },
+        &WindowBackdrop {
+            app,
+            hwnd,
+            force_reset,
+        },
     ) {
         let _ = app.emit(STATUS_EVENT, status);
     }
@@ -597,7 +608,20 @@ pub fn refresh(app: &AppHandle) {
     let state = app.state::<GlassState>();
     let hwnd = state.resolve_hwnd(app);
     let _gate = state.gate.lock();
-    refresh_locked(app, &state, hwnd);
+    refresh_locked(app, &state, hwnd, false);
+}
+
+/// Forces DWM backdrop attributes and WebView2's background colour to be re-applied even when
+/// `GlassState` already considers them current. Used after native window-frame mutations (such as
+/// embedded game teardown) or returning from a game session, where DWM or WebView2 can discard
+/// dark Mica or transparent composition behind the page.
+pub fn reapply(app: &AppHandle) {
+    let state = app.state::<GlassState>();
+    let hwnd = state.resolve_hwnd(app);
+    let _gate = state.gate.lock();
+    state.clear_suspended();
+    state.invalidate_applied();
+    refresh_locked(app, &state, hwnd, true);
 }
 
 /// Clears the native DWM backdrop so Windows stops compositing Mica while the launcher window is
@@ -615,7 +639,14 @@ pub fn suspend(app: &AppHandle) {
             // SAFETY: re-verify `IsWindowVisible == 0` under `gate` so a concurrent wake is honored.
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h as _) == 0 }
         }) {
-            state.apply_suspend(dark, &WindowBackdrop { app, hwnd });
+            state.apply_suspend(
+                dark,
+                &WindowBackdrop {
+                    app,
+                    hwnd,
+                    force_reset: false,
+                },
+            );
         }
         return;
     }
@@ -635,6 +666,7 @@ pub fn suspend(app: &AppHandle) {
                 &WindowBackdrop {
                     app: &app_clone,
                     hwnd: Some(h),
+                    force_reset: false,
                 },
             );
         }
@@ -647,7 +679,7 @@ pub fn resume(app: &AppHandle) {
     let hwnd = state.resolve_hwnd(app);
     let _gate = state.gate.lock();
     state.clear_suspended();
-    refresh_locked(app, &state, hwnd);
+    refresh_locked(app, &state, hwnd, false);
 }
 
 /// Starts the permanent `glass-watch` WinRT MTA thread to read the initial Windows transparency
@@ -737,6 +769,7 @@ pub fn watch_system_preference(app: AppHandle) -> Option<bool> {
 struct WindowBackdrop<'a> {
     app: &'a AppHandle,
     hwnd: Option<isize>,
+    force_reset: bool,
 }
 
 /// The warm paper colours of the opaque look (light matches `backgroundColor` in tauri.conf.json).
@@ -778,7 +811,11 @@ impl Backdrop for WindowBackdrop<'_> {
             dark,
             |enable, is_dark| {
                 let hwnd = self.hwnd.ok_or("the main window handle is unavailable")?;
-                native::set_backdrop(hwnd, enable, is_dark)
+                if self.force_reset {
+                    native::reapply_backdrop(hwnd, enable, is_dark)
+                } else {
+                    native::set_backdrop(hwnd, enable, is_dark)
+                }
             },
             |color| {
                 window
@@ -840,10 +877,11 @@ mod native {
     /// attribute 38 with `0x80070057`, so opaque mode skips `DWMWA_SYSTEMBACKDROP_TYPE` and
     /// `extend_frame` cleanly (`Ok(())`) so `DedupBackdrop` latches `AppliedBackdrop` without
     /// repeating `WARN` logs on every focus event.
-    pub(super) fn set_backdrop_with(
+    pub(super) fn set_backdrop_with_reset(
         backdrop_supported: bool,
         on: bool,
         dark: bool,
+        reset_before_enable: bool,
         mut set_attr: impl FnMut(i32, i32) -> Result<(), String>,
         mut set_frame: impl FnMut(bool) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -857,6 +895,12 @@ mod native {
             };
         }
         if on {
+            if reset_before_enable {
+                // Cycle `DWMWA_SYSTEMBACKDROP_TYPE` through `DWMSBT_NONE` so DWM discards any
+                // stale or light backdrop surface left behind after frame/style changes or
+                // fullscreen game exit before re-applying dark/light Mica.
+                let _ = set_attr(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+            }
             set_attr(DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val)?;
             set_frame(true)?;
             set_attr(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
@@ -868,11 +912,32 @@ mod native {
         }
     }
 
+    pub(super) fn set_backdrop_with(
+        backdrop_supported: bool,
+        on: bool,
+        dark: bool,
+        set_attr: impl FnMut(i32, i32) -> Result<(), String>,
+        set_frame: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        set_backdrop_with_reset(backdrop_supported, on, dark, false, set_attr, set_frame)
+    }
+
     pub fn set_backdrop(hwnd: isize, on: bool, dark: bool) -> Result<(), String> {
         set_backdrop_with(
             crate::system::supports_system_backdrop(),
             on,
             dark,
+            |attr, val| set_attribute(hwnd, attr, val),
+            |whole| extend_frame(hwnd, whole),
+        )
+    }
+
+    pub fn reapply_backdrop(hwnd: isize, on: bool, dark: bool) -> Result<(), String> {
+        set_backdrop_with_reset(
+            crate::system::supports_system_backdrop(),
+            on,
+            dark,
+            true,
             |attr, val| set_attribute(hwnd, attr, val),
             |whole| extend_frame(hwnd, whole),
         )
@@ -1234,5 +1299,69 @@ mod tests {
             on_frames.is_empty(),
             "must never extend DWM frame when system backdrop is unsupported"
         );
+    }
+
+    #[test]
+    fn invalidate_applied_forces_reapply_even_when_state_matches() {
+        let s = GlassState::new();
+        s.set_system_effects(Some(true));
+        let b = Recorder::new(false);
+
+        assert_eq!(
+            s.apply_refresh("system", true, false, false, &b),
+            Some(GlassStatus {
+                active: true,
+                live: true
+            })
+        );
+        assert_eq!(s.apply_refresh("system", true, false, false, &b), None);
+        assert_eq!(*b.calls.borrow(), [(true, true)]);
+
+        // Invalidating the cached applied state forces the next refresh to poke DWM/WebView2 again
+        // without re-emitting a redundant status event.
+        s.invalidate_applied();
+        assert_eq!(s.apply_refresh("system", true, false, false, &b), None);
+        assert_eq!(*b.calls.borrow(), [(true, true), (true, true)]);
+
+        // Subsequent refreshes go back to deduplicating.
+        assert_eq!(s.apply_refresh("system", true, false, false, &b), None);
+        assert_eq!(*b.calls.borrow(), [(true, true), (true, true)]);
+    }
+
+    #[test]
+    fn native_reapply_cycles_systembackdrop_through_none_before_restoring_dark_mica() {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+
+        let mut attrs = Vec::new();
+        let mut frames = Vec::new();
+        assert_eq!(
+            native::set_backdrop_with_reset(
+                true,
+                true,
+                true,
+                true,
+                |attr, val| {
+                    attrs.push((attr, val));
+                    Ok(())
+                },
+                |whole| {
+                    frames.push(whole);
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            attrs,
+            [
+                (DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE),
+                (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+                (DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW),
+            ]
+        );
+        assert_eq!(frames, [true]);
     }
 }
