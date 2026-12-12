@@ -34,7 +34,7 @@ pub use crate::versions::{LoaderVersion, McVersion, VersionId};
 
 use crate::portable::fsutil::{
     atomic_write, is_link, move_new_no_replace, read_bounded, reject_links_between,
-    remove_dir_all_with_retry, rename_with_retry,
+    remove_dir_all_with_retry,
 };
 use crate::portable::{PortableRoot, RelPath};
 use crate::versions::InvalidToken;
@@ -820,22 +820,34 @@ impl<'a> InstanceStore<'a> {
 
     /// Restores a retained profile from `instances/.removed/<folder>` back into `instances/` as
     /// `final_name`, preserving all user files (`game/`, `home/`, `playtime.json`) and updating
-    /// `instance.json` only when its `id` or `name` had to change to resolve a collision.
+    /// `instance.json` in place inside `.removed/` before the atomic directory move so an active
+    /// folder in `instances/` can never be left with a mismatched ID on crash.
     pub fn restore(&self, folder: &str, final_name: &str) -> Result<Instance, InstanceError> {
+        self.restore_with(folder, final_name, move_new_no_replace)
+    }
+
+    fn restore_with(
+        &self,
+        folder: &str,
+        final_name: &str,
+        mut move_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Instance, InstanceError> {
         validate_retained_folder(folder)?;
         let name = validate_name(final_name)?;
         let retained = self.read_retained(folder)?;
         let mut inst = retained.instance;
+        let orig_inst = inst.clone();
 
         fs::create_dir_all(self.root.instances_dir())?;
         reject_links_between(self.root.path(), &self.root.instances_dir()).map_err(map_link_err)?;
         let retained_dir = self.root.instances_dir().join(RETAINED_DIR);
         let src_dir = retained_dir.join(folder);
+        let src_manifest = src_dir.join(MANIFEST);
 
         if name == inst.name {
             let orig_dirs = self.dirs(&inst.id);
             if !orig_dirs.root().exists() {
-                match move_new_no_replace(&src_dir, orig_dirs.root()) {
+                match move_dir(&src_dir, orig_dirs.root()) {
                     Ok(()) => {
                         if fs::read_dir(&retained_dir).is_ok_and(|mut it| it.next().is_none()) {
                             let _ = fs::remove_dir(&retained_dir);
@@ -854,7 +866,7 @@ impl<'a> InstanceStore<'a> {
             slugify(&name)
         };
         let mut n = 1u32;
-        let (target_id, target_dirs) = loop {
+        loop {
             let candidate = if n == 1 {
                 base.clone()
             } else {
@@ -865,24 +877,26 @@ impl<'a> InstanceStore<'a> {
                 n += 1;
                 continue;
             }
-            match move_new_no_replace(&src_dir, dirs.root()) {
-                Ok(()) => break (candidate, dirs),
+            inst.id = candidate;
+            inst.name = name.clone();
+            atomic_write(&src_manifest, &serde_json::to_vec_pretty(&inst)?)?;
+            match move_dir(&src_dir, dirs.root()) {
+                Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     n += 1;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // Best-effort restore of the original manifest so a cancelled retry shows the
+                    // prior name; even without this step, the updated manifest stays valid and
+                    // readable inside `.removed/` for a retry.
+                    if let Ok(orig_bytes) = serde_json::to_vec_pretty(&orig_inst) {
+                        let _ = atomic_write(&src_manifest, &orig_bytes);
+                    }
+                    return Err(e.into());
+                }
             }
-        };
-
-        inst.id = target_id;
-        inst.name = name;
-        if let Err(e) = atomic_write(
-            &target_dirs.manifest_file(),
-            &serde_json::to_vec_pretty(&inst)?,
-        ) {
-            let _ = rename_with_retry(target_dirs.root(), &src_dir);
-            return Err(e.into());
         }
+
         if fs::read_dir(&retained_dir).is_ok_and(|mut it| it.next().is_none()) {
             let _ = fs::remove_dir(&retained_dir);
         }
