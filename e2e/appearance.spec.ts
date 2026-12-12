@@ -567,6 +567,7 @@ test.describe("capes", () => {
       await expect(equipSecond).toBeDisabled();
       await expect(next).toBeDisabled();
       await expect(prev).toBeDisabled();
+      await expect.poll(async () => (await backend.calls("set_account_skin")).length).toBe(1);
       await backend.release();
       await expect(equipSecond).toBeEnabled();
       await expect(next).toBeEnabled();
