@@ -444,11 +444,22 @@ impl GlassState {
         }
     }
 
-    fn clear_suspended(&self) {
+    fn is_suspended(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .suspended
+    }
+
+    fn clear_suspended(&self) -> bool {
         let _gate = self.gate.lock();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.seq = inner.seq.wrapping_add(1);
-        inner.suspended = false;
+        let was_suspended = inner.suspended;
+        if was_suspended {
+            inner.seq = inner.seq.wrapping_add(1);
+            inner.suspended = false;
+        }
+        was_suspended
     }
 
     fn invalidate_applied(&self) {
@@ -673,13 +684,21 @@ pub fn suspend(app: &AppHandle) {
     });
 }
 
-/// Re-enables backdrop updates and refreshes the window material when the launcher window returns.
-pub fn resume(app: &AppHandle) {
+/// Re-enables backdrop updates and refreshes the window material when the launcher window returns
+/// from a suspended state. Returns `true` if the backdrop was actually suspended and resumed, or
+/// `false` when it was already active.
+pub fn resume(app: &AppHandle) -> bool {
     let state = app.state::<GlassState>();
+    if !state.is_suspended() {
+        return false;
+    }
     let hwnd = state.resolve_hwnd(app);
     let _gate = state.gate.lock();
-    state.clear_suspended();
+    if !state.clear_suspended() {
+        return false;
+    }
     refresh_locked(app, &state, hwnd, false);
+    true
 }
 
 /// Starts the permanent `glass-watch` WinRT MTA thread to read the initial Windows transparency
@@ -1363,5 +1382,19 @@ mod tests {
             ]
         );
         assert_eq!(frames, [true]);
+    }
+
+    #[test]
+    fn clear_suspended_reports_whether_glass_was_actually_suspended() {
+        let s = GlassState::new();
+        let b = Recorder::new(false);
+        assert!(!s.is_suspended());
+        assert!(!s.clear_suspended());
+
+        s.apply_suspend(true, &b);
+        assert!(s.is_suspended());
+        assert!(s.clear_suspended());
+        assert!(!s.is_suspended());
+        assert!(!s.clear_suspended());
     }
 }
