@@ -109,7 +109,7 @@ describe.each(["inline", "modal"] as const)("Forgot passphrase (%s)", (layout) =
     expect(screen.getByRole("button", { name: "Keep trying" })).toHaveProperty("disabled", false);
     expect(onReset).not.toHaveBeenCalled();
     const confirm = screen.getByRole("button", { name: "Start fresh" });
-    expect(document.activeElement).toBe(confirm);
+    await waitFor(() => expect(document.activeElement).toBe(confirm));
     fireEvent.click(confirm);
     await waitFor(() => expect(onReset).toHaveBeenCalledWith(READY_ACCOUNTS));
     expect(api.resetVault).toHaveBeenCalledTimes(2);
@@ -132,7 +132,7 @@ describe.each(["inline", "modal"] as const)("Forgot passphrase (%s)", (layout) =
     expect(screen.queryByRole("button", { name: "Keep trying" })).toBeNull();
     const confirm = screen.getByRole("button", { name: "Start fresh" });
     expect(confirm).toHaveProperty("disabled", false);
-    expect(document.activeElement).toBe(confirm);
+    await waitFor(() => expect(document.activeElement).toBe(confirm));
     fireEvent.click(confirm);
     await waitFor(() => expect(onReset).toHaveBeenCalledWith(READY_ACCOUNTS));
     expect(api.resetVault).toHaveBeenCalledTimes(2);
