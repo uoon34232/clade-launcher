@@ -5,6 +5,7 @@ import type { AccountsApi, AccountsSnapshot } from "@/lib/accounts/api";
 import { READY_ACCOUNTS, appearanceStubs, recoveryStubs } from "@/test/testAccounts";
 import { setLocale } from "@/lib/i18n";
 import { BackendError } from "@/lib/ipc";
+import { resetUiSettings, saveBehavior } from "@/lib/settings/uiSettings";
 import { LaunchRefused, type LaunchApi, type LaunchEvent, type LaunchExit } from "@/lib/launch/api";
 import type { ProfileSummary, ProfilesApi, ProfilesSnapshot } from "@/lib/profiles/api";
 import { LauncherHome } from "./LauncherHome";
@@ -137,7 +138,10 @@ beforeEach(() => {
     });
   }
 });
-afterEach(() => cleanup());
+afterEach(async () => {
+  cleanup();
+  await resetUiSettings();
+});
 
 async function setup(
   profile: ProfileSummary = ready,
@@ -524,6 +528,7 @@ describe("launch problems in Russian", () => {
   });
 
   it("marks hero-stage inert while keeping PlayButton busy during embedLaunching and defers LaunchProblemDialog while embed.active is true", async () => {
+    await saveBehavior({ onLaunch: "embed" });
     const embedListeners = new Set<
       (s: {
         active: boolean;

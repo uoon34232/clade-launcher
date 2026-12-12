@@ -925,11 +925,12 @@ fn a_profile_cannot_be_launched_twice_and_closing_the_window_is_gated_on_a_live_
     s.mark_playing(&a);
     assert!(s.snapshot().contains(&("survival".to_owned(), "playing")));
 
-    s.set_exit_when_idle(true);
-    s.release(&a);
+    assert!(s.close_requested());
+    assert_eq!(s.finish_session(&a), (true, true));
     assert!(!s.has_live_game());
-    assert!(s.exit_when_idle(), "and then Clade finishes quitting");
-    s.release(&b);
+    assert!(s.hidden_by_close(), "the second profile is still starting");
+    assert_eq!(s.finish_session(&b), (true, false));
+    assert!(!s.hidden_by_close());
     assert!(s.claim(&a), "the profile can be launched again");
 }
 
@@ -1085,52 +1086,173 @@ fn seed_dev_fixture_accounts() {
     }
 }
 
-// ---- what happens to the window when a game ends
+// ---- what happens to the window when a game starts or ends
 
 #[test]
-fn a_failure_is_always_shown_whatever_the_window_preferences_say() {
+fn launch_minimize_requires_the_same_spawned_process_and_respects_close() {
+    let d = tempfile::tempdir().unwrap();
+    let s = LaunchState::new(PortableRoot::at(d.path()));
+    let id = InstanceId::new("alpha").unwrap();
+
+    assert!(s.claim(&id));
+    assert!(!s.may_minimize(&id, 1001), "before spawn");
+    s.set_pid(&id, 1001);
+    assert!(s.may_minimize(&id, 1001));
+    s.finish_session(&id);
+    assert!(!s.may_minimize(&id, 1001), "game already ended");
+
+    assert!(s.claim(&id));
+    s.set_pid(&id, 1002);
+    assert!(!s.may_minimize(&id, 1001), "stale launch callback");
+    assert!(s.may_minimize(&id, 1002));
+    assert!(s.close_requested());
+    assert!(!s.may_minimize(&id, 1002), "user closed Clade");
+    assert!(s.has_live_game());
+    assert_eq!(s.finish_session(&id), (true, false));
+}
+
+#[test]
+fn the_last_game_restores_clade_from_the_taskbar_or_after_clicking_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = InstanceId::new("survival").unwrap();
+    let last = InstanceId::new("creative").unwrap();
+    let prefs = crate::settings::BehaviorPrefs::default();
+    assert!(prefs.minimizes_on_launch());
+    let stay_hidden = prefs.stays_hidden_on_exit();
+    for click_close in [false, true] {
+        let state = LaunchState::new(PortableRoot::at(dir.path()));
+        assert!(state.claim(&first));
+        state.set_pid(&first, 1001);
+        assert!(state.claim(&last));
+        state.set_pid(&last, 1002);
+        // Windows reports a taskbar-minimized window as visible. The other path
+        // is restoring Clade during play and clicking X, which hides it entirely.
+        let (visible, minimized) = if click_close {
+            assert!(state.close_requested());
+            (false, false)
+        } else {
+            (true, true)
+        };
+        let finish = |id: &InstanceId| {
+            let (closed, other) = state.finish_session(id);
+            assert_eq!(closed, click_close);
+            window_plan(
+                ExitKind::Normal,
+                closed,
+                other,
+                visible,
+                minimized,
+                stay_hidden,
+            )
+        };
+        assert_eq!(finish(&first), WindowPlan::Leave);
+        assert!(state.has_live_game());
+        assert_eq!(finish(&last), WindowPlan::Reveal);
+        assert!(!state.hidden_by_close());
+        assert!(!state.is_closing());
+
+        // Clicking X in the previous session must not block a subsequent launch.
+        assert!(state.claim(&first));
+        state.set_pid(&first, 1003);
+        assert!(state.may_minimize(&first, 1003));
+        assert_eq!(state.finish_session(&first), (false, false));
+        assert!(!state.close_requested(), "X closes normally without a game");
+    }
+}
+
+#[test]
+fn a_pending_second_profile_delays_restore_until_it_finishes_or_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = InstanceId::new("live").unwrap();
+    let pending = InstanceId::new("pending").unwrap();
+    let state = LaunchState::new(PortableRoot::at(dir.path()));
+    assert!(state.claim(&live));
+    state.set_pid(&live, 1001);
+    state.mark_playing(&live);
+    assert!(state.claim(&pending));
+    let (closed, other) = state.finish_session(&live);
+    assert!(other, "pre-spawn launch still pending");
+    assert_eq!(
+        window_plan(ExitKind::Normal, closed, other, true, true, false),
+        WindowPlan::Leave
+    );
+    let (closed, other) = state.finish_session(&pending);
+    assert_eq!(
+        window_plan(ExitKind::FailedToStart, closed, other, true, true, false),
+        WindowPlan::Reveal
+    );
+}
+
+#[test]
+fn reopening_a_hidden_launcher_preserves_the_game_without_refocusing_it_on_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LaunchState::new(PortableRoot::at(dir.path()));
+    let id = InstanceId::new("survival").unwrap();
+    assert!(state.claim(&id));
+    state.set_pid(&id, 1001);
+    assert!(state.close_requested());
+    assert!(state.hidden_by_close());
+
+    // The single-instance wake handler does this before showing the window.
+    state.set_hidden_by_close(false);
+    assert!(state.has_live_game());
+    assert!(!state.claim(&id), "reopening is not a second game launch");
+    let (closed, other) = state.finish_session(&id);
+    assert_eq!(
+        window_plan(ExitKind::Normal, closed, other, true, false, false),
+        WindowPlan::Leave
+    );
+}
+
+#[test]
+fn exit_plan_distinguishes_minimized_closed_and_legacy_hidden_windows() {
     use crate::game_session::ExitKind::{Crashed, FailedToStart, Normal};
     use WindowPlan::{Leave, Quit, Reveal};
-    // (kind, closed during the game, another game running, window visible, stay hidden) -> plan
+    // (visible, minimized)
+    let open = (true, false);
+    let taskbar = (true, true);
+    let hidden = (false, false);
+    // (kind, closed during the game, another game running, window state, stay hidden) -> plan
     let cases = [
-        // a normal exit follows "When Minecraft closes"
-        (Normal, false, false, true, false, Leave),
-        (Normal, false, false, true, true, Leave),
-        (Normal, false, false, false, false, Reveal),
-        (Normal, false, false, false, true, Quit),
-        // hide on start + stay hidden, then the game crashes or never starts: the window comes back
-        (Crashed, false, false, false, true, Reveal),
-        (FailedToStart, false, false, false, true, Reveal),
-        (Crashed, false, false, false, false, Reveal),
-        // a failure also brings forward a window that is visible but buried or minimized
-        (Crashed, false, false, true, true, Reveal),
-        (FailedToStart, false, false, true, false, Reveal),
-        // closing Clade during the game keeps its meaning: it finishes quitting once the game ends
-        (Normal, true, false, false, false, Quit),
-        (Normal, true, false, false, true, Quit),
-        // while another game still runs nothing changes yet
-        (Crashed, false, true, false, true, Leave),
-        (Normal, false, true, false, true, Leave),
+        (Normal, false, false, open, false, Leave),
+        (Normal, false, false, open, true, Leave),
+        (Normal, false, false, taskbar, false, Reveal),
+        (Normal, false, false, taskbar, true, Leave),
+        // Only a legacy automatic hide quits with "Stay hidden"; X is temporary.
+        (Normal, false, false, hidden, false, Reveal),
+        (Normal, false, false, hidden, true, Quit),
+        (Normal, true, false, hidden, false, Reveal),
+        (Normal, true, false, hidden, true, Reveal),
+        // Failures still bring Clade to the front, even if it is already visible.
+        (Crashed, false, false, open, true, Reveal),
+        (FailedToStart, false, false, open, false, Reveal),
+        (Crashed, false, false, hidden, false, Reveal),
+        // While another game still runs nothing changes yet.
+        (Crashed, false, true, hidden, true, Leave),
+        (Normal, false, true, hidden, true, Leave),
+        (Normal, false, true, taskbar, false, Leave),
+        (Normal, true, true, hidden, false, Leave),
     ];
-    for (kind, closed, other, visible, stay, want) in cases {
+    for (kind, closed, other, (visible, minimized), stay, want) in cases {
         assert_eq!(
-            window_plan(kind, closed, other, visible, stay),
+            window_plan(kind, closed, other, visible, minimized, stay),
             want,
-            "{kind:?} closed={closed} other={other} visible={visible} stay_hidden={stay}"
+            "{kind:?} closed={closed} other={other} visible={visible} minimized={minimized} stay_hidden={stay}"
         );
     }
 }
 
 #[test]
 fn stay_hidden_can_only_ever_quit_after_a_clean_exit() {
-    use crate::game_session::ExitKind;
     for kind in [ExitKind::Crashed, ExitKind::FailedToStart] {
-        for visible in [true, false] {
-            assert_ne!(
-                window_plan(kind, false, false, visible, true),
-                WindowPlan::Quit,
-                "a failure must never end Clade silently"
-            );
+        for closed in [true, false] {
+            for (visible, minimized) in [(true, false), (true, true), (false, false)] {
+                assert_eq!(
+                    window_plan(kind, closed, false, visible, minimized, true),
+                    WindowPlan::Reveal,
+                    "a failure must never end Clade silently"
+                );
+            }
         }
     }
 }
@@ -1147,17 +1269,17 @@ fn close_requested_and_finish_session_are_atomic_and_eliminate_the_zombie_race()
     let closing_idle = LaunchState::new(PortableRoot::at(d.path()));
     assert!(!closing_idle.close_requested());
     assert!(closing_idle.is_closing());
-    assert!(!closing_idle.exit_when_idle());
+    assert!(!closing_idle.hidden_by_close());
     assert!(!closing_idle.claim(&a));
 
     let closing_pre_spawn = LaunchState::new(PortableRoot::at(d.path()));
     assert!(closing_pre_spawn.claim(&a));
     assert!(!closing_pre_spawn.close_requested());
     assert!(closing_pre_spawn.is_closing());
-    assert!(!closing_pre_spawn.exit_when_idle());
+    assert!(!closing_pre_spawn.hidden_by_close());
     assert!(!closing_pre_spawn.claim(&b));
 
-    // Two live games: CloseRequested hides, sets exit_when_idle atomically, and does not latch
+    // Two live games: CloseRequested hides, sets hidden_by_close atomically, and does not latch
     // `closing`; finishing the first reports another_running = true, second reports false.
     assert!(s.claim(&a));
     s.set_pid(&a, 1001);
@@ -1165,7 +1287,7 @@ fn close_requested_and_finish_session_are_atomic_and_eliminate_the_zombie_race()
     s.set_pid(&b, 1002);
     assert!(s.close_requested());
     assert!(!s.is_closing());
-    assert!(s.exit_when_idle());
+    assert!(s.hidden_by_close());
     assert_eq!(s.finish_session(&a), (true, true));
     assert_eq!(s.finish_session(&b), (true, false));
 

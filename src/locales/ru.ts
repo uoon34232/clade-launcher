@@ -264,6 +264,7 @@ export const ru: Record<MessageKey, Message> = {
   // ---- settings
   "settings.title": "Настройки",
   "settings.soundShort": "Звуки",
+  "settings.minimizeOnLaunch": "Сворачивать Clade при запуске Minecraft",
   "settings.theme.auto": "Авто",
   "settings.folderShort": "Папка",
   "settings.updateWithVersion": "v{version} · Обновить",

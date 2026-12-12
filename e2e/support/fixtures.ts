@@ -41,7 +41,7 @@ export interface FixtureUiSettings {
   memoryMb: number | null;
   /** What the (synthetic) computer allows, in MiB. */
   memory: { min: number; max: number; auto: number; total: number | null };
-  onLaunch: "embed" | "keep_open" | "hide";
+  onLaunch: "embed" | "keep_open" | "minimize" | "hide";
   onExit: "show" | "stay_hidden";
   version: string;
 }
@@ -246,7 +246,7 @@ export const DEFAULT_CONFIG: BackendConfig = {
     onboardingDone: true,
     memoryMb: null,
     memory: { min: 1024, max: 12288, auto: 4096, total: 16384 },
-    onLaunch: "embed",
+    onLaunch: "minimize",
     onExit: "show",
     version: "0.1.0",
   },

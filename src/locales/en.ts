@@ -258,6 +258,7 @@ export const en = {
   // ---- settings
   "settings.title": "Settings",
   "settings.soundShort": "Sounds",
+  "settings.minimizeOnLaunch": "Minimize Clade when Minecraft starts",
   "settings.theme.auto": "Auto",
   "settings.folderShort": "Folder",
   "settings.updateWithVersion": "v{version} · Update",
